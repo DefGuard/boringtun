@@ -802,4 +802,26 @@ mod tests {
         };
         assert_eq!(sent_packet_buf, recv_packet_buf);
     }
+
+    #[test]
+    fn handshake_init_with_small_buffer_is_not_consumed() {
+        let (mut my_tun, mut their_tun) = create_two_tuns();
+        let init = create_handshake_init(&mut my_tun);
+
+        let packet = Tunn::parse_incoming_packet(&init).unwrap();
+        let mut dst = vec![0u8; HANDSHAKE_RESP_SZ - 1];
+        let result = their_tun.handle_verified_packet(packet, &mut dst);
+        assert!(
+            matches!(
+                result,
+                TunnResult::Err(WireGuardError::DestinationBufferTooSmall)
+            ),
+            "{result:?}"
+        );
+
+        // The same initiation is still answered once there is room.
+        let resp = create_handshake_response(&mut their_tun, &init);
+        let keepalive = parse_handshake_resp(&mut my_tun, &resp);
+        parse_keepalive(&mut their_tun, &keepalive);
+    }
 }
