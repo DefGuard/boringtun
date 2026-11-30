@@ -345,6 +345,18 @@ pub struct HalfHandshake {
     pub peer_static_public: [u8; 32],
 }
 
+/// X25519 against a key the peer sent. An identity or small-order point gives
+/// the same all-zero shared secret whatever our private key is, so the
+/// handshake stops there instead of mixing it into the key schedule
+/// (RFC 7748 §6.1; the WireGuard paper rejects such points too).
+fn contributory(shared: x25519::SharedSecret) -> Result<x25519::SharedSecret, WireGuardError> {
+    if shared.was_contributory() {
+        Ok(shared)
+    } else {
+        Err(WireGuardError::WrongKey)
+    }
+}
+
 pub fn parse_handshake_anon(
     static_private: &x25519::StaticSecret,
     static_public: &x25519::PublicKey,
@@ -364,7 +376,7 @@ pub fn parse_handshake_anon(
     // initiator.chaining_key = HMAC(temp, 0x1)
     chaining_key = b2s_kdf1(&chaining_key, peer_ephemeral_public.as_bytes());
     // temp = HMAC(initiator.chaining_key, DH(initiator.ephemeral_private, responder.static_public))
-    let ephemeral_shared = static_private.diffie_hellman(&peer_ephemeral_public);
+    let ephemeral_shared = contributory(static_private.diffie_hellman(&peer_ephemeral_public))?;
     let (_, key) = b2s_kdf2(&chaining_key, &ephemeral_shared.to_bytes());
 
     let mut peer_static_public = [0u8; KEY_LEN];
@@ -515,10 +527,11 @@ impl Handshake {
         // initiator.chaining_key = HMAC(temp, 0x1)
         chaining_key = b2s_kdf1(&chaining_key, peer_ephemeral_public.as_bytes());
         // temp = HMAC(initiator.chaining_key, DH(initiator.ephemeral_private, responder.static_public))
-        let ephemeral_shared = self
-            .params
-            .static_private
-            .diffie_hellman(&peer_ephemeral_public);
+        let ephemeral_shared = contributory(
+            self.params
+                .static_private
+                .diffie_hellman(&peer_ephemeral_public),
+        )?;
         let (new_chaining_key, key) = b2s_kdf2(&chaining_key, &ephemeral_shared.to_bytes());
         chaining_key = new_chaining_key;
 
@@ -589,18 +602,21 @@ impl Handshake {
         // temp = HMAC(responder.chaining_key, msg.unencrypted_ephemeral)
         let (mut chaining_key, _) = b2s_kdf2(&state.chaining_key, unencrypted_ephemeral.as_bytes());
         // temp = HMAC(responder.chaining_key, DH(responder.ephemeral_private, initiator.ephemeral_public))
-        let ephemeral_shared = state
-            .ephemeral_private
-            .diffie_hellman(&unencrypted_ephemeral);
+        let ephemeral_shared = contributory(
+            state
+                .ephemeral_private
+                .diffie_hellman(&unencrypted_ephemeral),
+        )?;
         chaining_key = b2s_kdf1(&chaining_key, &ephemeral_shared.to_bytes());
         // temp = HMAC(responder.chaining_key, DH(responder.ephemeral_private, initiator.static_public))
         chaining_key = b2s_kdf1(
             &chaining_key,
-            &self
-                .params
-                .static_private
-                .diffie_hellman(&unencrypted_ephemeral)
-                .to_bytes(),
+            &contributory(
+                self.params
+                    .static_private
+                    .diffie_hellman(&unencrypted_ephemeral),
+            )?
+            .to_bytes(),
         );
         // temp = HMAC(responder.chaining_key, preshared_key)
         let (new_chaining_key, temp2, key) = b2s_kdf3(
