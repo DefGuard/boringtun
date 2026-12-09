@@ -8,7 +8,7 @@ use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
 #[cfg(feature = "mock-instant")]
 use mock_instant::global::Instant;
 use parking_lot::Mutex;
-use rand::Rng;
+use ring::rand::{SystemRandom, generate};
 
 use super::{
     HandshakeInit, HandshakeResponse, Packet, Tunn, TunnResult, WireGuardError,
@@ -56,11 +56,10 @@ pub struct RateLimiter {
 impl RateLimiter {
     #[must_use]
     pub fn new(public_key: &crate::x25519::PublicKey, limit: u64) -> Self {
-        let mut secret_key = [0u8; 16];
-        rand::rng().fill_bytes(&mut secret_key);
+        let rng = SystemRandom::new();
         RateLimiter {
-            nonce_key: Self::rand_bytes(),
-            secret_key,
+            nonce_key: generate(&rng).unwrap().expose(),
+            secret_key: generate(&rng).unwrap().expose(),
             start_time: Instant::now(),
             nonce_ctr: AtomicU64::new(0),
             mac1_key: b2s_hash(LABEL_MAC1, public_key.as_bytes()),
@@ -69,12 +68,6 @@ impl RateLimiter {
             count: AtomicU64::new(0),
             last_reset: Mutex::new(Instant::now()),
         }
-    }
-
-    fn rand_bytes() -> [u8; 32] {
-        let mut key = [0u8; 32];
-        rand::rng().fill_bytes(&mut key);
-        key
     }
 
     /// Reset packet count (ideally should be called with a period of 1 second)

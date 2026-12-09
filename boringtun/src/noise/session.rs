@@ -7,9 +7,9 @@ use std::{
 };
 
 use parking_lot::Mutex;
-use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
+use ring::aead::{Aad, LessSafeKey, Nonce};
 
-use super::{PacketData, errors::WireGuardError};
+use super::{PacketData, errors::WireGuardError, handshake::chacha20_key};
 
 pub struct Session {
     pub(crate) receiving_index: u32,
@@ -163,10 +163,8 @@ impl Session {
         Session {
             receiving_index: local_index,
             sending_index: peer_index,
-            receiver: LessSafeKey::new(
-                UnboundKey::new(&CHACHA20_POLY1305, &receiving_key).unwrap(),
-            ),
-            sender: LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, &sending_key).unwrap()),
+            receiver: chacha20_key(&receiving_key),
+            sender: chacha20_key(&sending_key),
             sending_key_counter: AtomicUsize::new(0),
             receiving_key_counter: Mutex::new(ReceivingKeyCounterValidator::default()),
         }

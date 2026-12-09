@@ -2,8 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 use std::{
-    mem,
-    ops::{Index, IndexMut},
+    sync::atomic::{AtomicU8, AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -23,7 +22,7 @@ pub(crate) const REKEY_TIMEOUT: Duration = Duration::from_secs(5);
 const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 const COOKIE_EXPIRATION_TIME: Duration = Duration::from_mins(2);
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub enum TimerName {
     /// Current time, updated each call to `update_timers`
     TimeCurrent,
@@ -52,18 +51,36 @@ use self::TimerName::{
     TimeSessionEstablished,
 };
 
+/// A [`Duration`] that can be updated through a shared reference.
+#[derive(Debug, Default)]
+struct AtomicDuration(AtomicU64);
+
+impl AtomicDuration {
+    fn load(&self) -> Duration {
+        Duration::from_nanos(self.0.load(Ordering::Relaxed))
+    }
+
+    fn store(&self, value: Duration) {
+        self.0.store(value.as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+
+const WANT_NOTHING: u8 = 0;
+/// We received data without sending anything back.
+const WANT_KEEPALIVE: u8 = 1;
+/// We sent data without hearing back.
+const WANT_HANDSHAKE: u8 = 2;
+
 #[derive(Debug)]
 pub struct Timers {
     /// Is the owner of the timer the initiator or the responder for the last handshake?
     is_initiator: bool,
     /// Start time of the tunnel
     time_started: Instant,
-    timers: [Duration; TimerName::Top as usize],
+    timers: [AtomicDuration; TimerName::Top as usize],
     pub(super) session_timers: [Duration; super::N_SESSIONS],
-    /// Did we receive data without sending anything back?
-    want_keepalive: bool,
-    /// Did we send data without hearing back?
-    want_handshake: bool,
+    /// One of `WANT_*`; a single atomic so keepalive and handshake are never both wanted.
+    want: AtomicU8,
     persistent_keepalive: u16,
     /// Should this timer call reset rr function (if not a shared rr instance)
     pub(super) should_reset_rr: bool,
@@ -76,8 +93,7 @@ impl Timers {
             time_started: Instant::now(),
             timers: Default::default(),
             session_timers: Default::default(),
-            want_keepalive: Default::default(),
-            want_handshake: Default::default(),
+            want: AtomicU8::new(WANT_NOTHING),
             persistent_keepalive: persistent_keepalive.unwrap_or_default(),
             should_reset_rr: reset_rr,
         }
@@ -91,43 +107,46 @@ impl Timers {
     // so the reference time frame is the same
     pub(super) fn clear(&mut self) {
         let now = Instant::now().duration_since(self.time_started);
-        for t in &mut self.timers[..] {
-            *t = now;
+        for t in &self.timers {
+            t.store(now);
         }
-        self.want_handshake = false;
-        self.want_keepalive = false;
+        self.want.store(WANT_NOTHING, Ordering::Relaxed);
     }
-}
 
-impl Index<TimerName> for Timers {
-    type Output = Duration;
-    fn index(&self, index: TimerName) -> &Duration {
-        &self.timers[index as usize]
+    pub(super) fn get(&self, name: TimerName) -> Duration {
+        self.timers[name as usize].load()
     }
-}
 
-impl IndexMut<TimerName> for Timers {
-    fn index_mut(&mut self, index: TimerName) -> &mut Duration {
-        &mut self.timers[index as usize]
+    fn set(&self, name: TimerName, value: Duration) {
+        self.timers[name as usize].store(value);
+    }
+
+    /// Clears `want` and returns true if it was set to `flag`.
+    fn take_want(&self, flag: u8) -> bool {
+        self.want
+            .compare_exchange(flag, WANT_NOTHING, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
     }
 }
 
 impl Tunn {
-    pub(super) fn timer_tick(&mut self, timer_name: TimerName) {
-        match timer_name {
-            TimeLastPacketReceived => {
-                self.timers.want_keepalive = true;
-                self.timers.want_handshake = false;
-            }
-            TimeLastPacketSent => {
-                self.timers.want_handshake = true;
-                self.timers.want_keepalive = false;
-            }
-            _ => {}
+    // Runs on every packet from every thread: storing only on change keeps the cache lines shared.
+    pub(super) fn timer_tick(&self, timer_name: TimerName) {
+        let want = match timer_name {
+            TimeLastPacketReceived => Some(WANT_KEEPALIVE),
+            TimeLastPacketSent => Some(WANT_HANDSHAKE),
+            _ => None,
+        };
+        if let Some(want) = want
+            && self.timers.want.load(Ordering::Relaxed) != want
+        {
+            self.timers.want.store(want, Ordering::Relaxed);
         }
 
-        let time = self.timers[TimeCurrent];
-        self.timers[timer_name] = time;
+        let now = self.timers.get(TimeCurrent);
+        if self.timers.get(timer_name) != now {
+            self.timers.set(timer_name, now);
+        }
     }
 
     pub(super) fn timer_tick_session_established(
@@ -137,7 +156,7 @@ impl Tunn {
     ) {
         self.timer_tick(TimeSessionEstablished);
         self.timers.session_timers[session_idx % crate::noise::N_SESSIONS] =
-            self.timers[TimeCurrent];
+            self.timers.get(TimeCurrent);
         self.timers.is_initiator = is_initiator;
     }
 
@@ -182,17 +201,17 @@ impl Tunn {
         // All the times are counted from tunnel initiation, for efficiency our timers are rounded
         // to a second, as there is no real benefit to having highly accurate timers.
         let now = time.duration_since(self.timers.time_started);
-        self.timers[TimeCurrent] = now;
+        self.timers.set(TimeCurrent, now);
 
         self.update_session_timers(now);
 
         // Load timers only once:
-        let session_established = self.timers[TimeSessionEstablished];
-        let handshake_started = self.timers[TimeLastHandshakeStarted];
-        let aut_packet_received = self.timers[TimeLastPacketReceived];
-        let aut_packet_sent = self.timers[TimeLastPacketSent];
-        let data_packet_received = self.timers[TimeLastDataPacketReceived];
-        let data_packet_sent = self.timers[TimeLastDataPacketSent];
+        let session_established = self.timers.get(TimeSessionEstablished);
+        let handshake_started = self.timers.get(TimeLastHandshakeStarted);
+        let aut_packet_received = self.timers.get(TimeLastPacketReceived);
+        let aut_packet_sent = self.timers.get(TimeLastPacketSent);
+        let data_packet_received = self.timers.get(TimeLastDataPacketReceived);
+        let data_packet_sent = self.timers.get(TimeLastDataPacketSent);
         let persistent_keepalive = self.timers.persistent_keepalive;
 
         if self.handshake.is_expired() {
@@ -201,7 +220,10 @@ impl Tunn {
 
         // Clear cookie after COOKIE_EXPIRATION_TIME
         if self.handshake.has_cookie()
-            && now.checked_sub(self.timers[TimeCookieReceived]).unwrap() >= COOKIE_EXPIRATION_TIME
+            && now
+                .checked_sub(self.timers.get(TimeCookieReceived))
+                .unwrap()
+                >= COOKIE_EXPIRATION_TIME
         {
             self.handshake.clear_cookie();
         }
@@ -278,7 +300,7 @@ impl Tunn {
             if data_packet_sent > aut_packet_received
                 && now.checked_sub(aut_packet_received).unwrap()
                     >= KEEPALIVE_TIMEOUT + REKEY_TIMEOUT
-                && mem::replace(&mut self.timers.want_handshake, false)
+                && self.timers.take_want(WANT_HANDSHAKE)
             {
                 tracing::warn!("HANDSHAKE(KEEPALIVE + REKEY_TIMEOUT)");
                 handshake_initiation_required = true;
@@ -289,7 +311,7 @@ impl Tunn {
                 // to the given peer in KEEPALIVE ms, we send an empty packet.
                 if data_packet_received > aut_packet_sent
                     && now.checked_sub(aut_packet_sent).unwrap() >= KEEPALIVE_TIMEOUT
-                    && mem::replace(&mut self.timers.want_keepalive, false)
+                    && self.timers.take_want(WANT_KEEPALIVE)
                 {
                     tracing::debug!("KEEPALIVE(KEEPALIVE_TIMEOUT)");
                     keepalive_required = true;
@@ -298,7 +320,7 @@ impl Tunn {
                 // Persistent KEEPALIVE
                 if persistent_keepalive > 0
                     && (now
-                        .checked_sub(self.timers[TimePersistentKeepalive])
+                        .checked_sub(self.timers.get(TimePersistentKeepalive))
                         .unwrap()
                         >= Duration::from_secs(persistent_keepalive.into()))
                 {
@@ -321,10 +343,10 @@ impl Tunn {
     }
 
     pub fn time_since_last_handshake(&self) -> Option<Duration> {
-        let current_session = self.current;
+        let current_session = self.current.load(Ordering::Relaxed);
         if self.sessions[current_session % super::N_SESSIONS].is_some() {
             let duration_since_tun_start = Instant::now().duration_since(self.timers.time_started);
-            let duration_since_session_established = self.timers[TimeSessionEstablished];
+            let duration_since_session_established = self.timers.get(TimeSessionEstablished);
 
             Some(
                 duration_since_tun_start

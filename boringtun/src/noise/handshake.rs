@@ -15,9 +15,10 @@ use blake2::{
     Blake2s256, Blake2sMac, Digest,
     digest::{FixedOutput, KeyInit},
 };
-use chacha20poly1305::{ChaCha20Poly1305, Nonce as ChaChaNonce, Tag, XChaCha20Poly1305, XNonce};
+use chacha20poly1305::{Tag, XChaCha20Poly1305, XNonce};
 #[cfg(feature = "mock-instant")]
 use mock_instant::global::Instant;
+use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 
 use super::{
     HandshakeInit, HandshakeResponse, PacketCookieReply, errors::WireGuardError, session::Session,
@@ -132,13 +133,15 @@ fn aead_chacha20_seal_inner(
     data: &[u8],
     aad: &[u8],
 ) {
-    let n = ChaChaNonce::try_from(nonce.as_slice()).unwrap();
     ciphertext[..data.len()].copy_from_slice(data);
-    let tag = ChaCha20Poly1305::new_from_slice(key)
-        .unwrap()
-        .encrypt_inout_detached(&n, aad, (&mut ciphertext[..data.len()]).into())
+    let tag = chacha20_key(key)
+        .seal_in_place_separate_tag(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(aad),
+            &mut ciphertext[..data.len()],
+        )
         .unwrap();
-    ciphertext[data.len()..].copy_from_slice(&tag);
+    ciphertext[data.len()..].copy_from_slice(tag.as_ref());
 }
 
 #[inline]
@@ -157,28 +160,20 @@ fn aead_chacha20_open(
     let mut scratch = [0u8; 48];
     scratch[..data.len()].copy_from_slice(data);
 
-    aead_chacha20_open_inner(buffer, key, nonce, &mut scratch[..data.len()], aad)
+    let plaintext = chacha20_key(key)
+        .open_in_place(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(aad),
+            &mut scratch[..data.len()],
+        )
         .map_err(|_| WireGuardError::InvalidAeadTag)?;
+    buffer.copy_from_slice(plaintext);
     Ok(())
 }
 
 #[inline]
-fn aead_chacha20_open_inner(
-    buffer: &mut [u8],
-    key: &[u8],
-    nonce: [u8; 12],
-    data: &mut [u8],
-    aad: &[u8],
-) -> Result<(), aead::Error> {
-    let n = ChaChaNonce::try_from(nonce.as_slice()).unwrap();
-    let ciphertext_len = data.len() - 16;
-    let (ciphertext, tag_bytes) = data.split_at_mut(ciphertext_len);
-    let tag = Tag::try_from(&tag_bytes[..]).unwrap();
-    ChaCha20Poly1305::new_from_slice(key)
-        .unwrap()
-        .decrypt_inout_detached(&n, aad, ciphertext.into(), &tag)?;
-    buffer.copy_from_slice(ciphertext);
-    Ok(())
+pub(super) fn chacha20_key(key: &[u8]) -> LessSafeKey {
+    LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, key).unwrap())
 }
 
 #[derive(Debug)]

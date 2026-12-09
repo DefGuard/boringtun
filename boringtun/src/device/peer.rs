@@ -82,10 +82,6 @@ impl Peer {
         self.endpoint.read()
     }
 
-    pub(crate) fn endpoint_mut(&self) -> parking_lot::RwLockWriteGuard<'_, Endpoint> {
-        self.endpoint.write()
-    }
-
     pub fn shutdown_endpoint(&self) {
         if let Some(conn) = self.endpoint.write().conn.take() {
             tracing::info!("Disconnecting from endpoint");
@@ -94,6 +90,10 @@ impl Peer {
     }
 
     pub fn set_endpoint(&self, addr: SocketAddr) -> bool {
+        // Called per received packet; the address rarely changes, so avoid the write lock.
+        if self.endpoint.read().addr == Some(addr) {
+            return false;
+        }
         let mut endpoint = self.endpoint.write();
         if endpoint.addr == Some(addr) {
             false

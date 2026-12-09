@@ -1,7 +1,7 @@
 use aead::{AeadInOut, KeyInit};
 use criterion::{BenchmarkId, Criterion, Throughput};
-use rand::Rng;
 use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
+use ring::rand::{SecureRandom, SystemRandom};
 
 fn chacha20poly1305_ring(key_bytes: &[u8], buf: &mut [u8]) {
     let len = buf.len();
@@ -49,10 +49,10 @@ pub fn bench_chacha20poly1305(c: &mut Criterion) {
                 let mut key = [0; 32];
                 let mut buf = vec![0; i + 16];
 
-                let mut rng = rand::rng();
+                let rng = SystemRandom::new();
 
-                rng.fill_bytes(&mut key);
-                rng.fill_bytes(&mut buf);
+                rng.fill(&mut key).unwrap();
+                rng.fill(&mut buf).unwrap();
 
                 b.iter(|| chacha20poly1305_ring(&key, &mut buf));
             },
@@ -65,10 +65,10 @@ pub fn bench_chacha20poly1305(c: &mut Criterion) {
                 let mut key = [0; 32];
                 let mut buf = vec![0; i + 16];
 
-                let mut rng = rand::rng();
+                let rng = SystemRandom::new();
 
-                rng.fill_bytes(&mut key);
-                rng.fill_bytes(&mut buf);
+                rng.fill(&mut key).unwrap();
+                rng.fill(&mut buf).unwrap();
 
                 b.iter(|| chacha20poly1305_non_ring(&key, &mut buf));
             },

@@ -12,7 +12,10 @@ use std::{
     collections::VecDeque,
     convert::{TryFrom, TryInto},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -67,13 +70,13 @@ pub struct Tunn {
     /// The N_SESSIONS most recent sessions, index is session id modulo N_SESSIONS
     sessions: [Option<session::Session>; N_SESSIONS],
     /// Index of most recently used session
-    current: usize,
+    current: AtomicUsize,
     /// Queue to store blocked packets
     packet_queue: VecDeque<Box<[u8]>>,
     /// Keeps tabs on the expiring timers
     timers: timers::Timers,
-    pub(crate) tx_bytes: usize,
-    pub(crate) rx_bytes: usize,
+    tx_bytes: AtomicUsize,
+    rx_bytes: AtomicUsize,
     rate_limiter: Arc<RateLimiter>,
 }
 
@@ -258,24 +261,43 @@ impl Tunn {
     /// Panics if dst buffer is too small.
     /// Size of dst should be at least src.len() + 32, and no less than 148 bytes.
     pub fn encapsulate<'a>(&mut self, src: &[u8], dst: &'a mut [u8]) -> TunnResult<'a> {
-        let current = self.current;
-        if let Some(ref session) = self.sessions[current % N_SESSIONS] {
-            // Send the packet using an established session
-            let packet = session.format_packet_data(src, dst);
-            self.timer_tick(TimerName::TimeLastPacketSent);
-            // Exclude KeepAlive packets from timer update.
-            if !src.is_empty() {
-                self.timer_tick(TimerName::TimeLastDataPacketSent);
-            }
-            // Include KeepAlive packets in the statistics.
-            self.tx_bytes += packet.len();
-            return TunnResult::WriteToNetwork(packet);
+        if let Some(len) = self.encapsulate_len(src, dst) {
+            return TunnResult::WriteToNetwork(&mut dst[..len]);
         }
 
         // If there is no session, queue the packet for future retry
         self.queue_packet(src);
         // Initiate a new handshake if none is in progress
         self.format_handshake_initiation(dst, false)
+    }
+
+    /// Encapsulates a packet with the current session, needing only shared access.
+    /// Returns `None` when no session is established; call [`Tunn::encapsulate`] then.
+    ///
+    /// # Panics
+    /// Panics if dst buffer is too small: it must hold at least src.len() + 32 bytes.
+    pub(crate) fn encapsulate_with_session<'a>(
+        &self,
+        src: &[u8],
+        dst: &'a mut [u8],
+    ) -> Option<&'a mut [u8]> {
+        let len = self.encapsulate_len(src, dst)?;
+        Some(&mut dst[..len])
+    }
+
+    // Returns a length rather than a slice so `encapsulate` can reuse `dst` on `None`.
+    fn encapsulate_len(&self, src: &[u8], dst: &mut [u8]) -> Option<usize> {
+        let current = self.current.load(Ordering::Relaxed);
+        let session = self.sessions[current % N_SESSIONS].as_ref()?;
+        let len = session.format_packet_data(src, dst).len();
+        self.timer_tick(TimerName::TimeLastPacketSent);
+        // Exclude KeepAlive packets from timer update.
+        if !src.is_empty() {
+            self.timer_tick(TimerName::TimeLastDataPacketSent);
+        }
+        // Include KeepAlive packets in the statistics.
+        self.tx_bytes.fetch_add(len, Ordering::Relaxed);
+        Some(len)
     }
 
     /// Receives a UDP datagram from the network and parses it.
@@ -406,8 +428,8 @@ impl Tunn {
     }
 
     /// Update the index of the currently used session, if needed
-    fn set_current_session(&mut self, new_idx: usize) {
-        let cur_idx = self.current;
+    fn set_current_session(&self, new_idx: usize) {
+        let cur_idx = self.current.load(Ordering::Relaxed);
         if cur_idx == new_idx {
             // There is nothing to do, already using this session, this is the common case
             return;
@@ -416,14 +438,23 @@ impl Tunn {
             || self.timers.session_timers[new_idx % N_SESSIONS]
                 >= self.timers.session_timers[cur_idx % N_SESSIONS]
         {
-            self.current = new_idx;
+            self.current.store(new_idx, Ordering::Relaxed);
             tracing::debug!(message = "New session", session = new_idx);
         }
     }
 
-    /// Decrypts a data packet, and stores the decapsulated packet in dst.
+    /// Decrypts a data packet into dst, needing only shared access.
+    pub(crate) fn decapsulate_data<'a>(
+        &self,
+        packet: &PacketData,
+        dst: &'a mut [u8],
+    ) -> TunnResult<'a> {
+        self.handle_data(packet, dst)
+            .unwrap_or_else(TunnResult::from)
+    }
+
     fn handle_data<'a>(
-        &mut self,
+        &self,
         packet: &PacketData,
         dst: &'a mut [u8],
     ) -> Result<TunnResult<'a>, WireGuardError> {
@@ -480,9 +511,10 @@ impl Tunn {
 
     /// Check if an IP packet is v4 or v6, truncate to the length indicated by the length field
     /// Returns the truncated packet and the source IP as TunnResult
-    fn validate_decapsulated_packet<'a>(&mut self, packet: &'a mut [u8]) -> TunnResult<'a> {
+    fn validate_decapsulated_packet<'a>(&self, packet: &'a mut [u8]) -> TunnResult<'a> {
         // Include KeepAlive packets in the statistics.
-        self.rx_bytes += DATA_MSG_HEADER_SZ + packet.len();
+        self.rx_bytes
+            .fetch_add(DATA_MSG_HEADER_SZ + packet.len(), Ordering::Relaxed);
 
         let (computed_len, src_ip_address) = match packet.len() {
             0 => return TunnResult::Done, // This is keepalive, and not an error
@@ -563,7 +595,7 @@ impl Tunn {
     }
 
     fn estimate_loss(&self) -> f32 {
-        let session_idx = self.current;
+        let session_idx = self.current.load(Ordering::Relaxed);
 
         let mut weight = 9.0;
         let mut cur_avg = 0.0;
@@ -598,8 +630,8 @@ impl Tunn {
     /// * Data bytes received
     pub fn stats(&self) -> (Option<Duration>, usize, usize, f32, Option<u32>) {
         let time = self.time_since_last_handshake();
-        let tx_bytes = self.tx_bytes;
-        let rx_bytes = self.rx_bytes;
+        let tx_bytes = self.tx_bytes.load(Ordering::Relaxed);
+        let rx_bytes = self.rx_bytes.load(Ordering::Relaxed);
         let loss = self.estimate_loss();
         let rtt = self.handshake.last_rtt;
 
@@ -620,16 +652,20 @@ mod tests {
     use crate::noise::timers::{REKEY_AFTER_TIME, REKEY_TIMEOUT};
 
     use super::*;
-    use rand::Rng;
+    use ring::rand::{SystemRandom, generate};
+
+    fn random_u32() -> u32 {
+        u32::from_ne_bytes(generate(&SystemRandom::new()).unwrap().expose())
+    }
 
     fn create_two_tuns() -> (Tunn, Tunn) {
         let my_secret_key = x25519_dalek::StaticSecret::random();
         let my_public_key = x25519_dalek::PublicKey::from(&my_secret_key);
-        let my_idx = rand::rng().next_u32();
+        let my_idx = random_u32();
 
         let their_secret_key = x25519_dalek::StaticSecret::random();
         let their_public_key = x25519_dalek::PublicKey::from(&their_secret_key);
-        let their_idx = rand::rng().next_u32();
+        let their_idx = random_u32();
 
         let my_tun = Tunn::new(my_secret_key, their_public_key, None, None, my_idx, None);
 
@@ -809,6 +845,72 @@ mod tests {
             unreachable!();
         };
         assert_eq!(sent_packet_buf, recv_packet_buf);
+    }
+
+    #[test]
+    fn concurrent_data_packets_with_shared_access() {
+        // Fewer than N_BITS packets in total, so any arrival order fits the replay window.
+        const THREADS: usize = 4;
+        const PER_THREAD: usize = 200;
+
+        let (my_tun, their_tun) = create_two_tuns_and_handshake();
+        let sent_packet_buf = create_ipv4_udp_packet();
+        let tx_before = my_tun.stats().1;
+        let rx_before = their_tun.stats().2;
+
+        let encrypted: Vec<Vec<u8>> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    s.spawn(|| {
+                        let mut dst = [0u8; 1024];
+                        (0..PER_THREAD)
+                            .map(|_| {
+                                my_tun
+                                    .encapsulate_with_session(&sent_packet_buf, &mut dst)
+                                    .expect("session is established")
+                                    .to_vec()
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap())
+                .collect()
+        });
+
+        // Each packet must use a distinct counter, i.e. a distinct nonce.
+        let counters: std::collections::HashSet<_> =
+            encrypted.iter().map(|p| p[8..16].to_vec()).collect();
+        assert_eq!(counters.len(), THREADS * PER_THREAD);
+
+        std::thread::scope(|s| {
+            for chunk in encrypted.chunks(PER_THREAD) {
+                let their_tun = &their_tun;
+                let sent_packet_buf = &sent_packet_buf;
+                s.spawn(move || {
+                    let mut dst = [0u8; 1024];
+                    for packet in chunk {
+                        let Ok(Packet::PacketData(data)) = Tunn::parse_incoming_packet(packet)
+                        else {
+                            panic!("not a data packet");
+                        };
+                        let TunnResult::WriteToTunnelV4(recv, _) =
+                            their_tun.decapsulate_data(&data, &mut dst)
+                        else {
+                            panic!("decryption failed");
+                        };
+                        assert_eq!(sent_packet_buf, recv);
+                    }
+                });
+            }
+        });
+
+        let sent: usize = encrypted.iter().map(Vec::len).sum();
+        assert_eq!(my_tun.stats().1 - tx_before, sent);
+        let received = THREADS * PER_THREAD * (DATA_MSG_HEADER_SZ + sent_packet_buf.len());
+        assert_eq!(their_tun.stats().2 - rx_before, received);
     }
 
     #[test]
