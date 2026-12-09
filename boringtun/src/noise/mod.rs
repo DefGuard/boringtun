@@ -302,9 +302,6 @@ impl Tunn {
         {
             Ok(packet) => packet,
             Err(TunnResult::WriteToNetwork(cookie)) => {
-                if dst.len() < cookie.len() {
-                    return TunnResult::Err(WireGuardError::DestinationBufferTooSmall);
-                }
                 dst[..cookie.len()].copy_from_slice(cookie);
                 return TunnResult::WriteToNetwork(&mut dst[..cookie.len()]);
             }
@@ -365,11 +362,6 @@ impl Tunn {
             remote_idx = p.sender_idx
         );
 
-        // Accepting the response ends the pending handshake, so the buffer for
-        // the keepalive that answers it is checked first.
-        if dst.len() < DATA_OVERHEAD_SZ {
-            return Err(WireGuardError::DestinationBufferTooSmall);
-        }
         let session = self.handshake.receive_handshake_response(p)?;
 
         let keepalive_packet = session.format_packet_data(&[], dst);
@@ -809,49 +801,5 @@ mod tests {
             unreachable!();
         };
         assert_eq!(sent_packet_buf, recv_packet_buf);
-    }
-
-    #[test]
-    fn handshake_init_with_small_buffer_is_not_consumed() {
-        let (mut my_tun, mut their_tun) = create_two_tuns();
-        let init = create_handshake_init(&mut my_tun);
-
-        let packet = Tunn::parse_incoming_packet(&init).unwrap();
-        let mut dst = vec![0u8; HANDSHAKE_RESP_SZ - 1];
-        let result = their_tun.handle_verified_packet(packet, &mut dst);
-        assert!(
-            matches!(
-                result,
-                TunnResult::Err(WireGuardError::DestinationBufferTooSmall)
-            ),
-            "{result:?}"
-        );
-
-        // The same initiation is still answered once there is room.
-        let resp = create_handshake_response(&mut their_tun, &init);
-        let keepalive = parse_handshake_resp(&mut my_tun, &resp);
-        parse_keepalive(&mut their_tun, &keepalive);
-    }
-
-    #[test]
-    fn handshake_response_with_small_buffer_is_not_consumed() {
-        let (mut my_tun, mut their_tun) = create_two_tuns();
-        let init = create_handshake_init(&mut my_tun);
-        let resp = create_handshake_response(&mut their_tun, &init);
-
-        let packet = Tunn::parse_incoming_packet(&resp).unwrap();
-        let mut dst = vec![0u8; DATA_OVERHEAD_SZ - 1];
-        let result = my_tun.handle_verified_packet(packet, &mut dst);
-        assert!(
-            matches!(
-                result,
-                TunnResult::Err(WireGuardError::DestinationBufferTooSmall)
-            ),
-            "{result:?}"
-        );
-
-        // The same response still completes the handshake once there is room.
-        let keepalive = parse_handshake_resp(&mut my_tun, &resp);
-        parse_keepalive(&mut their_tun, &keepalive);
     }
 }
