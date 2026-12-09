@@ -797,19 +797,18 @@ impl Device {
                     };
 
                     let mut peer = peer_lock.read();
-                    let result = match peer
+                    let result = if let Some(packet) = peer
                         .tunnel
                         .encapsulate_with_session(src, &mut t.dst_buf[..])
                     {
-                        Some(packet) => TunnResult::WriteToNetwork(packet),
-                        None => {
-                            // No session yet: queueing and starting a handshake need exclusive access.
-                            drop(peer);
-                            let mut writer = peer_lock.write();
-                            let result = writer.tunnel.encapsulate(src, &mut t.dst_buf[..]);
-                            peer = RwLockWriteGuard::downgrade(writer);
-                            result
-                        }
+                        TunnResult::WriteToNetwork(packet)
+                    } else {
+                        // No session yet: queueing and starting a handshake need exclusive access.
+                        drop(peer);
+                        let mut writer = peer_lock.write();
+                        let result = writer.tunnel.encapsulate(src, &mut t.dst_buf[..]);
+                        peer = RwLockWriteGuard::downgrade(writer);
+                        result
                     };
 
                     match result {
@@ -856,16 +855,13 @@ fn decapsulate_verified<'a>(
     packet: Packet<'_>,
     dst: &'a mut [u8],
 ) -> TunnResult<'a> {
-    match &packet {
-        Packet::PacketData(data) => {
-            let p = peer.read();
-            filter_allowed_ips(&p, p.tunnel.decapsulate_data(data, dst))
-        }
-        _ => {
-            let mut p = peer.write();
-            let result = p.tunnel.handle_verified_packet(packet, dst);
-            filter_allowed_ips(&p, result)
-        }
+    if let Packet::PacketData(data) = &packet {
+        let p = peer.read();
+        filter_allowed_ips(&p, p.tunnel.decapsulate_data(data, dst))
+    } else {
+        let mut p = peer.write();
+        let result = p.tunnel.handle_verified_packet(packet, dst);
+        filter_allowed_ips(&p, result)
     }
 }
 

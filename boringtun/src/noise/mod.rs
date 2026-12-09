@@ -223,9 +223,9 @@ impl Tunn {
                 preshared_key,
             ),
             sessions: Default::default(),
-            current: Default::default(),
-            tx_bytes: Default::default(),
-            rx_bytes: Default::default(),
+            current: AtomicUsize::default(),
+            tx_bytes: AtomicUsize::default(),
+            rx_bytes: AtomicUsize::default(),
 
             packet_queue: VecDeque::with_capacity(MAX_QUEUE_DEPTH),
             timers: Timers::new(persistent_keepalive, rate_limiter.is_none()),
