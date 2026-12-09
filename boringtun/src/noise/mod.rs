@@ -648,6 +648,8 @@ impl Tunn {
 
 #[cfg(test)]
 mod tests {
+    use std::{collections::HashSet, thread::scope};
+
     #[cfg(feature = "mock-instant")]
     use crate::noise::timers::{REKEY_AFTER_TIME, REKEY_TIMEOUT};
 
@@ -858,8 +860,8 @@ mod tests {
         let tx_before = my_tun.stats().1;
         let rx_before = their_tun.stats().2;
 
-        let encrypted: Vec<Vec<u8>> = std::thread::scope(|s| {
-            let handles: Vec<_> = (0..THREADS)
+        let encrypted = scope(|s| {
+            let handles = (0..THREADS)
                 .map(|_| {
                     s.spawn(|| {
                         let mut dst = [0u8; 1024];
@@ -873,19 +875,21 @@ mod tests {
                             .collect::<Vec<_>>()
                     })
                 })
-                .collect();
+                .collect::<Vec<_>>();
             handles
                 .into_iter()
                 .flat_map(|h| h.join().unwrap())
-                .collect()
+                .collect::<Vec<_>>()
         });
 
         // Each packet must use a distinct counter, i.e. a distinct nonce.
-        let counters: std::collections::HashSet<_> =
-            encrypted.iter().map(|p| p[8..16].to_vec()).collect();
+        let counters = encrypted
+            .iter()
+            .map(|p| p[8..16].to_vec())
+            .collect::<HashSet<_>>();
         assert_eq!(counters.len(), THREADS * PER_THREAD);
 
-        std::thread::scope(|s| {
+        scope(|s| {
             for chunk in encrypted.chunks(PER_THREAD) {
                 let their_tun = &their_tun;
                 let sent_packet_buf = &sent_packet_buf;
