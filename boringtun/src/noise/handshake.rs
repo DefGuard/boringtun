@@ -195,6 +195,20 @@ struct TimeStamper {
     instant_at_start: Instant,
 }
 
+pub trait Contributory: Sized {
+    fn contributory(self) -> Result<Self, WireGuardError>;
+}
+
+impl Contributory for x25519::SharedSecret {
+    fn contributory(self) -> Result<Self, WireGuardError> {
+        if self.was_contributory() {
+            Ok(self)
+        } else {
+            Err(WireGuardError::WrongKey)
+        }
+    }
+}
+
 impl TimeStamper {
     /// Create a new TimeStamper
     pub fn new() -> TimeStamper {
