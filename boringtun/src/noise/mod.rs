@@ -429,16 +429,17 @@ impl Tunn {
 
     /// Update the index of the currently used session, if needed
     fn set_current_session(&self, new_idx: usize) {
-        let cur_idx = self.current.load(Ordering::Relaxed);
-        if cur_idx == new_idx {
-            // There is nothing to do, already using this session, this is the common case
-            return;
-        }
-        if self.sessions[cur_idx % N_SESSIONS].is_none()
-            || self.timers.session_timers[new_idx % N_SESSIONS]
-                >= self.timers.session_timers[cur_idx % N_SESSIONS]
-        {
-            self.current.store(new_idx, Ordering::Relaxed);
+        // Concurrent readers may race here; CAS keeps an older session from overwriting a newer one.
+        let updated = self
+            .current
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur_idx| {
+                let newer = self.sessions[cur_idx % N_SESSIONS].is_none()
+                    || self.timers.session_timers[new_idx % N_SESSIONS]
+                        >= self.timers.session_timers[cur_idx % N_SESSIONS];
+                (cur_idx != new_idx && newer).then_some(new_idx)
+            })
+            .is_ok();
+        if updated {
             tracing::debug!(message = "New session", session = new_idx);
         }
     }

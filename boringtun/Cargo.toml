@@ -2,7 +2,7 @@
 name = "defguard_boringtun"
 description = "an implementation of the WireGuard® protocol designed for portability and speed"
 version = "0.7.2"
-rust-version = "1.91.0"
+rust-version = "1.95.0"
 authors = [
     "Noah Kennedy <nkennedy@cloudflare.com>",
     "Andy Grover <agrover@cloudflare.com>",
