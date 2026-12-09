@@ -365,7 +365,7 @@ pub fn parse_handshake_anon(
     chaining_key = b2s_kdf1(&chaining_key, peer_ephemeral_public.as_bytes());
     // temp = HMAC(initiator.chaining_key, DH(initiator.ephemeral_private, responder.static_public))
     let ephemeral_shared = static_private.diffie_hellman(&peer_ephemeral_public);
-    let (_, key) = b2s_kdf2(&chaining_key, &ephemeral_shared.to_bytes());
+    let (_, key) = b2s_kdf2(&chaining_key, ephemeral_shared.as_bytes());
 
     let mut peer_static_public = [0u8; KEY_LEN];
     // msg.encrypted_static = AEAD(key, 0, initiator.static_public, initiator.hash)
@@ -524,7 +524,7 @@ impl Handshake {
             .params
             .static_private
             .diffie_hellman(&peer_ephemeral_public);
-        let (new_chaining_key, key) = b2s_kdf2(&chaining_key, &ephemeral_shared.to_bytes());
+        let (new_chaining_key, key) = b2s_kdf2(&chaining_key, ephemeral_shared.as_bytes());
         chaining_key = new_chaining_key;
 
         let mut peer_static_public_decrypted = [0u8; KEY_LEN];
@@ -597,15 +597,14 @@ impl Handshake {
         let ephemeral_shared = state
             .ephemeral_private
             .diffie_hellman(&unencrypted_ephemeral);
-        chaining_key = b2s_kdf1(&chaining_key, &ephemeral_shared.to_bytes());
+        chaining_key = b2s_kdf1(&chaining_key, ephemeral_shared.as_bytes());
         // temp = HMAC(responder.chaining_key, DH(responder.ephemeral_private, initiator.static_public))
         chaining_key = b2s_kdf1(
             &chaining_key,
-            &self
-                .params
+            self.params
                 .static_private
                 .diffie_hellman(&unencrypted_ephemeral)
-                .to_bytes(),
+                .as_bytes(),
         );
         // temp = HMAC(responder.chaining_key, preshared_key)
         let (new_chaining_key, temp2, key) = b2s_kdf3(
@@ -732,7 +731,7 @@ impl Handshake {
         chaining_key = b2s_kdf1(&chaining_key, unencrypted_ephemeral);
         // temp = HMAC(initiator.chaining_key, DH(initiator.ephemeral_private, responder.static_public))
         let ephemeral_shared = ephemeral_private.diffie_hellman(&self.params.peer_static_public);
-        let (new_chaining_key, key) = b2s_kdf2(&chaining_key, &ephemeral_shared.to_bytes());
+        let (new_chaining_key, key) = b2s_kdf2(&chaining_key, ephemeral_shared.as_bytes());
         chaining_key = new_chaining_key;
         // msg.encrypted_static = AEAD(key, 0, initiator.static_public, initiator.hash)
         aead_chacha20_seal(
@@ -812,13 +811,13 @@ impl Handshake {
         chaining_key = b2s_kdf1(&chaining_key, unencrypted_ephemeral);
         // temp = HMAC(responder.chaining_key, DH(responder.ephemeral_private, initiator.ephemeral_public))
         let ephemeral_shared = ephemeral_private.diffie_hellman(&peer_ephemeral_public);
-        chaining_key = b2s_kdf1(&chaining_key, &ephemeral_shared.to_bytes());
+        chaining_key = b2s_kdf1(&chaining_key, ephemeral_shared.as_bytes());
         // temp = HMAC(responder.chaining_key, DH(responder.ephemeral_private, initiator.static_public))
         chaining_key = b2s_kdf1(
             &chaining_key,
-            &ephemeral_private
+            ephemeral_private
                 .diffie_hellman(&self.params.peer_static_public)
-                .to_bytes(),
+                .as_bytes(),
         );
         // temp = HMAC(responder.chaining_key, preshared_key)
         let (new_chaining_key, temp2, key) = b2s_kdf3(
