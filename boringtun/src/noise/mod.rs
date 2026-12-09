@@ -802,4 +802,138 @@ mod tests {
         };
         assert_eq!(sent_packet_buf, recv_packet_buf);
     }
+
+    /// The identity and small-order Curve25519 points, their encodings that
+    /// differ by a multiple of the field prime, and each of those with bit 255
+    /// set, which X25519 ignores: X25519 with any of them yields an all-zero
+    /// shared secret.
+    fn low_order_encodings() -> Vec<[u8; 32]> {
+        let points: [[u8; 32]; 7] = [
+            [0; 32],
+            {
+                let mut p = [0; 32];
+                p[0] = 1;
+                p
+            },
+            [
+                0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f,
+                0xc4, 0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16,
+                0x5f, 0x49, 0xb8, 0x00,
+            ],
+            [
+                0x5f, 0x9c, 0x95, 0xbc, 0xa3, 0x50, 0x8c, 0x24, 0xb1, 0xd0, 0xb1, 0x55, 0x9c, 0x83,
+                0xef, 0x5b, 0x04, 0x44, 0x5c, 0xc4, 0x58, 0x1c, 0x8e, 0x86, 0xd8, 0x22, 0x4e, 0xdd,
+                0xd0, 0x9f, 0x11, 0x57,
+            ],
+            {
+                // p - 1
+                let mut p = [0xff; 32];
+                p[0] = 0xec;
+                p[31] = 0x7f;
+                p
+            },
+            {
+                // p
+                let mut p = [0xff; 32];
+                p[0] = 0xed;
+                p[31] = 0x7f;
+                p
+            },
+            {
+                // p + 1
+                let mut p = [0xff; 32];
+                p[0] = 0xee;
+                p[31] = 0x7f;
+                p
+            },
+        ];
+        points
+            .into_iter()
+            .flat_map(|p| {
+                let mut high = p;
+                high[31] |= 0x80;
+                [p, high]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn handshake_init_with_low_order_ephemeral_is_rejected() {
+        for point in low_order_encodings() {
+            let (mut my_tun, mut their_tun) = create_two_tuns();
+            let mut init = create_handshake_init(&mut my_tun);
+            // type (4) and sender index (4), then the unencrypted ephemeral
+            init[8..40].copy_from_slice(&point);
+
+            let packet = Tunn::parse_incoming_packet(&init).unwrap();
+            let mut dst = vec![0u8; 2048];
+            let result = their_tun.handle_verified_packet(packet, &mut dst);
+            assert!(
+                matches!(result, TunnResult::Err(WireGuardError::WrongKey)),
+                "{point:02x?}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn anonymous_handshake_init_with_low_order_ephemeral_is_rejected() {
+        let their_secret = x25519_dalek::StaticSecret::random();
+        let their_public = x25519_dalek::PublicKey::from(&their_secret);
+        for point in low_order_encodings() {
+            let my_secret = x25519_dalek::StaticSecret::random();
+            let mut my_tun = Tunn::new(my_secret, their_public, None, None, 1, None);
+            let mut init = create_handshake_init(&mut my_tun);
+            init[8..40].copy_from_slice(&point);
+
+            let Packet::HandshakeInit(packet) = Tunn::parse_incoming_packet(&init).unwrap() else {
+                unreachable!();
+            };
+            let result = handshake::parse_handshake_anon(&their_secret, &their_public, &packet);
+            assert!(
+                matches!(result, Err(WireGuardError::WrongKey)),
+                "{point:02x?}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn handshake_response_with_low_order_ephemeral_is_rejected() {
+        for point in low_order_encodings() {
+            let (mut my_tun, mut their_tun) = create_two_tuns();
+            let init = create_handshake_init(&mut my_tun);
+            let resp = create_handshake_response(&mut their_tun, &init);
+            let mut forged = resp.clone();
+            // type (4), sender index (4) and receiver index (4), then the
+            // unencrypted ephemeral
+            forged[12..44].copy_from_slice(&point);
+
+            let packet = Tunn::parse_incoming_packet(&forged).unwrap();
+            let mut dst = vec![0u8; 2048];
+            let result = my_tun.handle_verified_packet(packet, &mut dst);
+            assert!(
+                matches!(result, TunnResult::Err(WireGuardError::WrongKey)),
+                "{point:02x?}: {result:?}"
+            );
+
+            // The forged response leaves the handshake waiting for the real one.
+            let keepalive = parse_handshake_resp(&mut my_tun, &resp);
+            parse_keepalive(&mut their_tun, &keepalive);
+        }
+    }
+
+    #[test]
+    fn peer_configured_with_low_order_key_is_refused() {
+        for point in low_order_encodings() {
+            let my_secret = x25519_dalek::StaticSecret::random();
+            let peer = x25519_dalek::PublicKey::from(point);
+            let mut my_tun = Tunn::new(my_secret, peer, None, None, 1, None);
+
+            let mut dst = vec![0u8; 2048];
+            let result = my_tun.format_handshake_initiation(&mut dst, false);
+            assert!(
+                matches!(result, TunnResult::Err(WireGuardError::WrongKey)),
+                "{point:02x?}: {result:?}"
+            );
+        }
+    }
 }

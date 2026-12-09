@@ -195,20 +195,6 @@ struct TimeStamper {
     instant_at_start: Instant,
 }
 
-pub trait Contributory: Sized {
-    fn contributory(self) -> Result<Self, WireGuardError>;
-}
-
-impl Contributory for x25519::SharedSecret {
-    fn contributory(self) -> Result<Self, WireGuardError> {
-        if self.was_contributory() {
-            Ok(self)
-        } else {
-            Err(WireGuardError::WrongKey)
-        }
-    }
-}
-
 impl TimeStamper {
     /// Create a new TimeStamper
     pub fn new() -> TimeStamper {
@@ -359,6 +345,20 @@ pub struct HalfHandshake {
     pub peer_static_public: [u8; 32],
 }
 
+trait Contributory: Sized {
+    fn contributory(self) -> Result<Self, WireGuardError>;
+}
+
+impl Contributory for x25519::SharedSecret {
+    fn contributory(self) -> Result<Self, WireGuardError> {
+        if self.was_contributory() {
+            Ok(self)
+        } else {
+            Err(WireGuardError::WrongKey)
+        }
+    }
+}
+
 pub fn parse_handshake_anon(
     static_private: &x25519::StaticSecret,
     static_public: &x25519::PublicKey,
@@ -378,7 +378,9 @@ pub fn parse_handshake_anon(
     // initiator.chaining_key = HMAC(temp, 0x1)
     chaining_key = b2s_kdf1(&chaining_key, peer_ephemeral_public.as_bytes());
     // temp = HMAC(initiator.chaining_key, DH(initiator.ephemeral_private, responder.static_public))
-    let ephemeral_shared = static_private.diffie_hellman(&peer_ephemeral_public);
+    let ephemeral_shared = static_private
+        .diffie_hellman(&peer_ephemeral_public)
+        .contributory()?;
     let (_, key) = b2s_kdf2(&chaining_key, &ephemeral_shared.to_bytes());
 
     let mut peer_static_public = [0u8; KEY_LEN];
@@ -532,7 +534,8 @@ impl Handshake {
         let ephemeral_shared = self
             .params
             .static_private
-            .diffie_hellman(&peer_ephemeral_public);
+            .diffie_hellman(&peer_ephemeral_public)
+            .contributory()?;
         let (new_chaining_key, key) = b2s_kdf2(&chaining_key, &ephemeral_shared.to_bytes());
         chaining_key = new_chaining_key;
 
@@ -553,6 +556,9 @@ impl Handshake {
         // initiator.hash = HASH(initiator.hash || msg.encrypted_static)
         hash = b2s_hash(&hash, packet.encrypted_static);
         // temp = HMAC(initiator.chaining_key, DH(initiator.static_private, responder.static_public))
+        if !self.params.static_shared.was_contributory() {
+            return Err(WireGuardError::WrongKey);
+        }
         let (new_chaining_key, key) = b2s_kdf2(&chaining_key, self.params.static_shared.as_bytes());
         chaining_key = new_chaining_key;
         // msg.encrypted_timestamp = AEAD(key, 0, TAI64N(), initiator.hash)
@@ -605,7 +611,8 @@ impl Handshake {
         // temp = HMAC(responder.chaining_key, DH(responder.ephemeral_private, initiator.ephemeral_public))
         let ephemeral_shared = state
             .ephemeral_private
-            .diffie_hellman(&unencrypted_ephemeral);
+            .diffie_hellman(&unencrypted_ephemeral)
+            .contributory()?;
         chaining_key = b2s_kdf1(&chaining_key, &ephemeral_shared.to_bytes());
         // temp = HMAC(responder.chaining_key, DH(responder.ephemeral_private, initiator.static_public))
         chaining_key = b2s_kdf1(
@@ -614,6 +621,7 @@ impl Handshake {
                 .params
                 .static_private
                 .diffie_hellman(&unencrypted_ephemeral)
+                .contributory()?
                 .to_bytes(),
         );
         // temp = HMAC(responder.chaining_key, preshared_key)
@@ -740,7 +748,9 @@ impl Handshake {
         // initiator.chaining_key = HMAC(temp, 0x1)
         chaining_key = b2s_kdf1(&chaining_key, unencrypted_ephemeral);
         // temp = HMAC(initiator.chaining_key, DH(initiator.ephemeral_private, responder.static_public))
-        let ephemeral_shared = ephemeral_private.diffie_hellman(&self.params.peer_static_public);
+        let ephemeral_shared = ephemeral_private
+            .diffie_hellman(&self.params.peer_static_public)
+            .contributory()?;
         let (new_chaining_key, key) = b2s_kdf2(&chaining_key, &ephemeral_shared.to_bytes());
         chaining_key = new_chaining_key;
         // msg.encrypted_static = AEAD(key, 0, initiator.static_public, initiator.hash)
@@ -754,6 +764,9 @@ impl Handshake {
         // initiator.hash = HASH(initiator.hash || msg.encrypted_static)
         hash = b2s_hash(&hash, encrypted_static);
         // temp = HMAC(initiator.chaining_key, DH(initiator.static_private, responder.static_public))
+        if !self.params.static_shared.was_contributory() {
+            return Err(WireGuardError::WrongKey);
+        }
         let (new_chaining_key, key) = b2s_kdf2(&chaining_key, self.params.static_shared.as_bytes());
         chaining_key = new_chaining_key;
         // msg.encrypted_timestamp = AEAD(key, 0, TAI64N(), initiator.hash)
@@ -827,6 +840,7 @@ impl Handshake {
             &chaining_key,
             &ephemeral_private
                 .diffie_hellman(&self.params.peer_static_public)
+                .contributory()?
                 .to_bytes(),
         );
         // temp = HMAC(responder.chaining_key, preshared_key)
