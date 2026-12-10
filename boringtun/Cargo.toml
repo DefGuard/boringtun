@@ -46,6 +46,7 @@ x25519-dalek = { version = "3.0", default-features = false, features = [
     "precomputed-tables",
     "reusable_secrets",
     "static_secrets",
+    "zeroize",
 ] }
 
 [target.'cfg(unix)'.dependencies]
