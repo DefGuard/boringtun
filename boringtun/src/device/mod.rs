@@ -677,15 +677,14 @@ impl Device {
                     }
 
                     // This packet was OK, that means we want to create a connected socket for this peer
-                    let addr = addr.as_socket().unwrap();
-                    let ip_addr = addr.ip();
                     let p = peer.read();
-                    let endpoint_changed = p.set_endpoint(addr);
+                    let endpoint_changed = p.set_endpoint(addr.as_socket().unwrap());
+                    // The endpoint may change concurrently; trust the connected address.
                     if d.config.use_connected_socket
                         && (endpoint_changed || p.endpoint().conn.is_none())
-                        && let Ok(sock) = p.connect_endpoint(d.listen_port, d.fwmark)
+                        && let Ok((sock, connected)) = p.connect_endpoint(d.listen_port, d.fwmark)
                     {
-                        d.register_conn_handler(Arc::clone(peer), sock, ip_addr)
+                        d.register_conn_handler(Arc::clone(peer), sock, connected.ip())
                             .unwrap();
                     }
 
@@ -803,7 +802,7 @@ impl Device {
                     {
                         TunnResult::WriteToNetwork(packet)
                     } else {
-                        // No session yet: queueing and starting a handshake need exclusive access.
+                        // Queueing and handshaking need the write lock.
                         drop(peer);
                         let mut writer = peer_lock.write();
                         let result = writer.tunnel.encapsulate(src, &mut t.dst_buf[..]);
@@ -839,7 +838,7 @@ impl Device {
     }
 }
 
-/// Drops decrypted packets whose source address is not one of the peer's allowed IPs.
+/// Drops packets from IPs the peer isn't allowed to use.
 fn filter_allowed_ips<'a>(peer: &Peer, result: TunnResult<'a>) -> TunnResult<'a> {
     match result {
         TunnResult::WriteToTunnelV4(_, addr) if !peer.is_allowed_ip(addr) => TunnResult::Done,
@@ -849,7 +848,7 @@ fn filter_allowed_ips<'a>(peer: &Peer, result: TunnResult<'a>) -> TunnResult<'a>
 }
 
 /// Decapsulates a packet that passed the rate limiter.
-/// Data packets take the peer's read lock so several threads can decrypt at once.
+/// Data packets take only the read lock, so threads decrypt in parallel.
 fn decapsulate_verified<'a>(
     peer: &RwLock<Peer>,
     packet: Packet<'_>,
@@ -873,7 +872,7 @@ fn decapsulate_datagram<'a>(
     dst: &'a mut [u8],
 ) -> TunnResult<'a> {
     match Tunn::parse_incoming_packet(datagram) {
-        // The rate limiter only inspects handshakes, so data packets can skip it.
+        // The rate limiter only checks handshakes.
         Ok(packet @ Packet::PacketData(_)) => decapsulate_verified(peer, packet, dst),
         Ok(_) => {
             let mut p = peer.write();
@@ -884,10 +883,10 @@ fn decapsulate_datagram<'a>(
     }
 }
 
-/// Sends packets that were queued while waiting for a handshake.
+/// Sends packets queued during the handshake.
 fn flush_queue(peer: &RwLock<Peer>, dst: &mut [u8], mut send: impl FnMut(&[u8])) {
     loop {
-        // The write guard is a temporary, so it is released before sending.
+        // The temporary guard is dropped before sending.
         let result = peer.write().tunnel.decapsulate(None, &[], dst);
         let TunnResult::WriteToNetwork(packet) = result else {
             break;

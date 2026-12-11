@@ -37,7 +37,7 @@ const AEAD_SIZE: usize = 16;
 
 // Receiving buffer constants
 const WORD_SIZE: u64 = 64;
-// Matches the kernel and wireguard-go windows; senders encrypt concurrently, so packets arrive reordered.
+// Same as kernel and wireguard-go; concurrent senders reorder packets.
 const N_WORDS: u64 = 128;
 const N_BITS: u64 = WORD_SIZE * N_WORDS;
 

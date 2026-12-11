@@ -90,7 +90,7 @@ impl Peer {
     }
 
     pub fn set_endpoint(&self, addr: SocketAddr) -> bool {
-        // Called per received packet; the address rarely changes, so avoid the write lock.
+        // Hot path: the address rarely changes, so check under the read lock first.
         if self.endpoint.read().addr == Some(addr) {
             return false;
         }
@@ -112,7 +112,7 @@ impl Peer {
         &self,
         port: u16,
         #[allow(unused)] fwmark: Option<u32>,
-    ) -> Result<socket2::Socket, Error> {
+    ) -> Result<(socket2::Socket, SocketAddr), Error> {
         let mut endpoint = self.endpoint.write();
 
         if endpoint.conn.is_some() {
@@ -148,7 +148,7 @@ impl Peer {
 
         endpoint.conn = Some(udp_conn.try_clone().unwrap());
 
-        Ok(udp_conn)
+        Ok((udp_conn, addr))
     }
 
     pub fn is_allowed_ip<I: Into<IpAddr>>(&self, addr: I) -> bool {

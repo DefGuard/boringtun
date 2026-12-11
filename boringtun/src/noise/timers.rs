@@ -51,7 +51,7 @@ use self::TimerName::{
     TimeSessionEstablished,
 };
 
-/// A [`Duration`] that can be updated through a shared reference.
+/// A [`Duration`] settable through `&self`.
 #[derive(Debug, Default)]
 struct AtomicDuration(AtomicU64);
 
@@ -79,7 +79,7 @@ pub struct Timers {
     time_started: Instant,
     timers: [AtomicDuration; TimerName::Top as usize],
     pub(super) session_timers: [Duration; super::N_SESSIONS],
-    /// One of `WANT_*`; a single atomic so keepalive and handshake are never both wanted.
+    /// One of `WANT_*`, so keepalive and handshake are mutually exclusive.
     want: AtomicU8,
     persistent_keepalive: u16,
     /// Should this timer call reset rr function (if not a shared rr instance)
@@ -130,7 +130,7 @@ impl Timers {
 }
 
 impl Tunn {
-    // Runs on every packet from every thread: storing only on change keeps the cache lines shared.
+    // Hot path on every thread: skip unchanged stores to keep cache lines shared.
     pub(super) fn timer_tick(&self, timer_name: TimerName) {
         let want = match timer_name {
             TimeLastPacketReceived => Some(WANT_KEEPALIVE),

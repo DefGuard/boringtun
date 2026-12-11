@@ -271,8 +271,7 @@ impl Tunn {
         self.format_handshake_initiation(dst, false)
     }
 
-    /// Encapsulates a packet with the current session, needing only shared access.
-    /// Returns `None` when no session is established; call [`Tunn::encapsulate`] then.
+    /// Encrypts with the current session; returns `None` if there is none.
     ///
     /// # Panics
     /// Panics if dst buffer is too small: it must hold at least src.len() + 32 bytes.
@@ -285,7 +284,7 @@ impl Tunn {
         Some(&mut dst[..len])
     }
 
-    // Returns a length rather than a slice so `encapsulate` can reuse `dst` on `None`.
+    // Returns a length so `encapsulate` can reuse `dst` on `None`.
     fn encapsulate_len(&self, src: &[u8], dst: &mut [u8]) -> Option<usize> {
         let current = self.current.load(Ordering::Relaxed);
         let session = self.sessions[current % N_SESSIONS].as_ref()?;
@@ -429,7 +428,7 @@ impl Tunn {
 
     /// Update the index of the currently used session, if needed
     fn set_current_session(&self, new_idx: usize) {
-        // Concurrent readers may race here; CAS keeps an older session from overwriting a newer one.
+        // CAS so a racing thread can't replace a newer session with an older one.
         let updated = self
             .current
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur_idx| {
@@ -444,7 +443,7 @@ impl Tunn {
         }
     }
 
-    /// Decrypts a data packet into dst, needing only shared access.
+    /// Decrypts a data packet with shared access.
     pub(crate) fn decapsulate_data<'a>(
         &self,
         packet: &PacketData,
@@ -852,7 +851,7 @@ mod tests {
 
     #[test]
     fn concurrent_data_packets_with_shared_access() {
-        // Fewer than N_BITS packets in total, so any arrival order fits the replay window.
+        // Total stays under N_BITS, so any order fits the replay window.
         const THREADS: usize = 4;
         const PER_THREAD: usize = 200;
 
@@ -883,7 +882,7 @@ mod tests {
                 .collect::<Vec<_>>()
         });
 
-        // Each packet must use a distinct counter, i.e. a distinct nonce.
+        // Counters are nonces, so they must be unique.
         let counters = encrypted
             .iter()
             .map(|p| p[8..16].to_vec())
