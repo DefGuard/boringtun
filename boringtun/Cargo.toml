@@ -2,7 +2,7 @@
 name = "defguard_boringtun"
 description = "an implementation of the WireGuard® protocol designed for portability and speed"
 version = "0.7.2"
-rust-version = "1.91.0"
+rust-version = "1.95.0"
 authors = [
     "Noah Kennedy <nkennedy@cloudflare.com>",
     "Andy Grover <agrover@cloudflare.com>",
@@ -34,7 +34,6 @@ ip_network_table = "0.2"
 libc = "0.2"
 mock_instant = { version = "0.6", optional = true }
 parking_lot = "0.13"
-rand = "0.10"
 ring = { version = "0.17", default-features = false }
 socket2 = { version = "0.6", features = ["all"], optional = true }
 thiserror = { version = "2", optional = true }

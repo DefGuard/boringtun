@@ -37,7 +37,7 @@ pub mod tun;
 
 use std::{
     collections::HashMap,
-    io::{self, Write as _},
+    io,
     mem::MaybeUninit,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     os::unix::io::AsRawFd,
@@ -50,10 +50,10 @@ use std::{
 };
 
 use allowed_ips::AllowedIps;
-use parking_lot::Mutex;
+use parking_lot::{RwLock, RwLockWriteGuard};
 use peer::{AllowedIP, Peer};
 use poll::{EventPoll, EventRef, WaitResult};
-use rand::Rng;
+use ring::rand::{SystemRandom, generate};
 use socket2::{Domain, Protocol, Type};
 use tun::TunSocket;
 
@@ -161,9 +161,9 @@ pub struct Device {
     yield_notice: Option<EventRef>,
     exit_notice: Option<EventRef>,
 
-    peers: HashMap<x25519::PublicKey, Arc<Mutex<Peer>>>,
-    peers_by_ip: AllowedIps<Arc<Mutex<Peer>>>,
-    peers_by_idx: HashMap<u32, Arc<Mutex<Peer>>>,
+    peers: HashMap<x25519::PublicKey, Arc<RwLock<Peer>>>,
+    peers_by_ip: AllowedIps<Arc<RwLock<Peer>>>,
+    peers_by_idx: HashMap<u32, Arc<RwLock<Peer>>>,
     next_index: IndexLfsr,
 
     config: DeviceConfig,
@@ -308,12 +308,12 @@ impl Device {
         if let Some(peer) = self.peers.remove(pub_key) {
             // Found a peer to remove, now purge all references to it:
             {
-                let p = peer.lock();
+                let p = peer.read();
                 p.shutdown_endpoint(); // close open udp socket and free the closure
                 self.peers_by_idx.remove(&p.index());
             }
             self.peers_by_ip
-                .remove(&|p: &Arc<Mutex<Peer>>| Arc::ptr_eq(&peer, p));
+                .remove(&|p: &Arc<RwLock<Peer>>| Arc::ptr_eq(&peer, p));
 
             tracing::info!("Peer removed");
         }
@@ -360,7 +360,7 @@ impl Device {
 
         let peer = Peer::new(tunn, next_index, endpoint, allowed_ips, preshared_key);
 
-        let peer = Arc::new(Mutex::new(peer));
+        let peer = Arc::new(RwLock::new(peer));
         self.peers.insert(pub_key, Arc::clone(&peer));
         self.peers_by_idx.insert(next_index, Arc::clone(&peer));
 
@@ -444,7 +444,7 @@ impl Device {
         }
 
         for peer in self.peers.values() {
-            peer.lock().shutdown_endpoint();
+            peer.read().shutdown_endpoint();
         }
 
         // Then open new sockets and bind to the port
@@ -486,7 +486,7 @@ impl Device {
         let rate_limiter = Arc::new(RateLimiter::new(&public_key, HANDSHAKE_RATE_LIMIT));
 
         for peer in self.peers.values_mut() {
-            peer.lock().tunnel.set_static_private(
+            peer.write().tunnel.set_static_private(
                 private_key.clone(),
                 public_key,
                 Some(Arc::clone(&rate_limiter)),
@@ -512,7 +512,7 @@ impl Device {
 
         // Then on all currently connected sockets
         for peer in self.peers.values() {
-            if let Some(ref sock) = peer.lock().endpoint().conn {
+            if let Some(ref sock) = peer.read().endpoint().conn {
                 sock.set_mark(mark)?;
             }
         }
@@ -564,7 +564,7 @@ impl Device {
 
                 // Go over each peer and invoke the timer function
                 for peer in peer_map.values() {
-                    let mut p = peer.lock();
+                    let mut p = peer.write();
                     let Some(endpoint_addr) = p.endpoint().addr else {
                         continue;
                     };
@@ -658,72 +658,33 @@ impl Device {
                     };
 
                     let Some(peer) = peer else { continue };
-                    let mut flush = false;
-                    let mut packet_to_network = None;
-                    let mut packet_to_tunnel = None;
-                    let mut packet_to_tunnel_v6 = false;
 
-                    {
-                        let mut p = peer.lock();
-
-                        // We found a peer, use it to decapsulate the message.
-                        match p
-                            .tunnel
-                            .handle_verified_packet(parsed_packet, &mut t.dst_buf[..])
-                        {
-                            TunnResult::Done => {}
-                            TunnResult::Err(_) => continue,
-                            TunnResult::WriteToNetwork(packet) => {
-                                flush = true;
-                                packet_to_network = Some(packet);
-                            }
-                            TunnResult::WriteToTunnelV4(packet, addr) => {
-                                if p.is_allowed_ip(addr) {
-                                    packet_to_tunnel = Some(packet);
-                                }
-                            }
-                            TunnResult::WriteToTunnelV6(packet, addr) => {
-                                if p.is_allowed_ip(addr) {
-                                    packet_to_tunnel = Some(packet);
-                                    packet_to_tunnel_v6 = true;
-                                }
-                            }
+                    match decapsulate_verified(peer, parsed_packet, &mut t.dst_buf[..]) {
+                        TunnResult::Done => {}
+                        TunnResult::Err(_) => continue,
+                        TunnResult::WriteToNetwork(packet) => {
+                            let _: Result<_, _> = udp.send_to(packet, &addr);
+                            flush_queue(peer, &mut t.dst_buf[..], |packet| {
+                                let _: Result<_, _> = udp.send_to(packet, &addr);
+                            });
                         }
-                    }
-
-                    if let Some(packet) = packet_to_network {
-                        let _: Result<_, _> = udp.send_to(packet, &addr);
-                    } else if let Some(packet) = packet_to_tunnel {
-                        if packet_to_tunnel_v6 {
-                            let _ = t.iface.write6(packet);
-                        } else {
+                        TunnResult::WriteToTunnelV4(packet, _) => {
                             let _ = t.iface.write4(packet);
                         }
-                    }
-
-                    if flush {
-                        // Flush pending queue
-                        while let Some(packet) = {
-                            let mut p = peer.lock();
-                            match p.tunnel.decapsulate(None, &[], &mut t.dst_buf[..]) {
-                                TunnResult::WriteToNetwork(packet) => Some(packet),
-                                _ => None,
-                            }
-                        } {
-                            let _: Result<_, _> = udp.send_to(packet, &addr);
+                        TunnResult::WriteToTunnelV6(packet, _) => {
+                            let _ = t.iface.write6(packet);
                         }
                     }
 
                     // This packet was OK, that means we want to create a connected socket for this peer
-                    let addr = addr.as_socket().unwrap();
-                    let ip_addr = addr.ip();
-                    let p = peer.lock();
-                    let endpoint_changed = p.set_endpoint(addr);
+                    let p = peer.read();
+                    let endpoint_changed = p.set_endpoint(addr.as_socket().unwrap());
+                    // The endpoint may change concurrently; trust the connected address.
                     if d.config.use_connected_socket
                         && (endpoint_changed || p.endpoint().conn.is_none())
-                        && let Ok(sock) = p.connect_endpoint(d.listen_port, d.fwmark)
+                        && let Ok((sock, connected)) = p.connect_endpoint(d.listen_port, d.fwmark)
                     {
-                        d.register_conn_handler(Arc::clone(peer), sock, ip_addr)
+                        d.register_conn_handler(Arc::clone(peer), sock, connected.ip())
                             .unwrap();
                     }
 
@@ -740,7 +701,7 @@ impl Device {
 
     fn register_conn_handler(
         &self,
-        peer: Arc<Mutex<Peer>>,
+        peer: Arc<RwLock<Peer>>,
         udp: socket2::Socket,
         peer_addr: IpAddr,
     ) -> Result<(), Error> {
@@ -758,58 +719,27 @@ impl Device {
                 let src_buf = unsafe { &mut *(&raw mut t.src_buf[..] as *mut [MaybeUninit<u8>]) };
 
                 while let Ok(read_bytes) = udp.recv(src_buf) {
-                    let mut flush = false;
-                    let mut packet_to_network = None;
-                    let mut packet_to_tunnel = None;
-                    let mut packet_to_tunnel_v6 = false;
-
-                    {
-                        let mut p = peer.lock();
-                        match p.tunnel.decapsulate(
-                            Some(peer_addr),
-                            &t.src_buf[..read_bytes],
-                            &mut t.dst_buf[..],
-                        ) {
-                            TunnResult::Done => {}
-                            TunnResult::Err(e) => eprintln!("Decapsulate error {e:?}"),
-                            TunnResult::WriteToNetwork(packet) => {
-                                flush = true;
-                                packet_to_network = Some(packet);
-                            }
-                            TunnResult::WriteToTunnelV4(packet, addr) => {
-                                if p.is_allowed_ip(addr) {
-                                    packet_to_tunnel = Some(packet);
-                                }
-                            }
-                            TunnResult::WriteToTunnelV6(packet, addr) => {
-                                if p.is_allowed_ip(addr) {
-                                    packet_to_tunnel = Some(packet);
-                                    packet_to_tunnel_v6 = true;
-                                }
-                            }
+                    match decapsulate_datagram(
+                        &peer,
+                        peer_addr,
+                        &t.src_buf[..read_bytes],
+                        &mut t.dst_buf[..],
+                    ) {
+                        TunnResult::Done => {}
+                        TunnResult::Err(e) => {
+                            tracing::debug!(message = "Decapsulate error", error = ?e);
                         }
-                    }
-
-                    if let Some(packet) = packet_to_network {
-                        let _: Result<_, _> = udp.send(packet);
-                    } else if let Some(packet) = packet_to_tunnel {
-                        if packet_to_tunnel_v6 {
-                            let _ = iface.write6(packet);
-                        } else {
+                        TunnResult::WriteToNetwork(packet) => {
+                            let _: Result<_, _> = udp.send(packet);
+                            flush_queue(&peer, &mut t.dst_buf[..], |packet| {
+                                let _: Result<_, _> = udp.send(packet);
+                            });
+                        }
+                        TunnResult::WriteToTunnelV4(packet, _) => {
                             let _ = iface.write4(packet);
                         }
-                    }
-
-                    if flush {
-                        // Flush pending queue
-                        while let Some(packet) = {
-                            let mut p = peer.lock();
-                            match p.tunnel.decapsulate(None, &[], &mut t.dst_buf[..]) {
-                                TunnResult::WriteToNetwork(packet) => Some(packet),
-                                _ => None,
-                            }
-                        } {
-                            let _: Result<_, _> = udp.send(packet);
+                        TunnResult::WriteToTunnelV6(packet, _) => {
+                            let _ = iface.write6(packet);
                         }
                     }
 
@@ -861,21 +791,35 @@ impl Device {
                         continue;
                     };
 
-                    let mut peer = match peers.find(dst_addr) {
-                        Some(peer) => peer.lock(),
-                        None => continue,
+                    let Some(peer_lock) = peers.find(dst_addr) else {
+                        continue;
                     };
 
-                    match peer.tunnel.encapsulate(src, &mut t.dst_buf[..]) {
+                    let mut peer = peer_lock.read();
+                    let result = if let Some(packet) = peer
+                        .tunnel
+                        .encapsulate_with_session(src, &mut t.dst_buf[..])
+                    {
+                        TunnResult::WriteToNetwork(packet)
+                    } else {
+                        // Queueing and handshaking need the write lock.
+                        drop(peer);
+                        let mut writer = peer_lock.write();
+                        let result = writer.tunnel.encapsulate(src, &mut t.dst_buf[..]);
+                        peer = RwLockWriteGuard::downgrade(writer);
+                        result
+                    };
+
+                    match result {
                         TunnResult::Done => {}
                         TunnResult::Err(e) => {
                             tracing::error!(message = "Encapsulate error", error = ?e);
                         }
                         TunnResult::WriteToNetwork(packet) => {
-                            let mut endpoint = peer.endpoint_mut();
-                            if let Some(conn) = endpoint.conn.as_mut() {
+                            let endpoint = peer.endpoint();
+                            if let Some(conn) = endpoint.conn.as_ref() {
                                 // Prefer to send using the connected socket
-                                let _: Result<_, _> = conn.write(packet);
+                                let _: Result<_, _> = conn.send(packet);
                             } else if let Some(addr @ SocketAddr::V4(_)) = endpoint.addr {
                                 let _: Result<_, _> = udp4.send_to(packet, &addr.into());
                             } else if let Some(addr @ SocketAddr::V6(_)) = endpoint.addr {
@@ -891,6 +835,63 @@ impl Device {
             }),
         )?;
         Ok(())
+    }
+}
+
+/// Drops packets from IPs the peer isn't allowed to use.
+fn filter_allowed_ips<'a>(peer: &Peer, result: TunnResult<'a>) -> TunnResult<'a> {
+    match result {
+        TunnResult::WriteToTunnelV4(_, addr) if !peer.is_allowed_ip(addr) => TunnResult::Done,
+        TunnResult::WriteToTunnelV6(_, addr) if !peer.is_allowed_ip(addr) => TunnResult::Done,
+        result => result,
+    }
+}
+
+/// Decapsulates a packet that passed the rate limiter.
+/// Data packets take only the read lock, so threads decrypt in parallel.
+fn decapsulate_verified<'a>(
+    peer: &RwLock<Peer>,
+    packet: Packet<'_>,
+    dst: &'a mut [u8],
+) -> TunnResult<'a> {
+    if let Packet::PacketData(data) = &packet {
+        let p = peer.read();
+        filter_allowed_ips(&p, p.tunnel.decapsulate_data(data, dst))
+    } else {
+        let mut p = peer.write();
+        let result = p.tunnel.handle_verified_packet(packet, dst);
+        filter_allowed_ips(&p, result)
+    }
+}
+
+/// Decapsulates a datagram from a peer's connected socket.
+fn decapsulate_datagram<'a>(
+    peer: &RwLock<Peer>,
+    src_addr: IpAddr,
+    datagram: &[u8],
+    dst: &'a mut [u8],
+) -> TunnResult<'a> {
+    match Tunn::parse_incoming_packet(datagram) {
+        // The rate limiter only checks handshakes.
+        Ok(packet @ Packet::PacketData(_)) => decapsulate_verified(peer, packet, dst),
+        Ok(_) => {
+            let mut p = peer.write();
+            let result = p.tunnel.decapsulate(Some(src_addr), datagram, dst);
+            filter_allowed_ips(&p, result)
+        }
+        Err(e) => TunnResult::Err(e),
+    }
+}
+
+/// Sends packets queued during the handshake.
+fn flush_queue(peer: &RwLock<Peer>, dst: &mut [u8], mut send: impl FnMut(&[u8])) {
+    loop {
+        // The temporary guard is dropped before sending.
+        let result = peer.write().tunnel.decapsulate(None, &[], dst);
+        let TunnResult::WriteToNetwork(packet) = result else {
+            break;
+        };
+        send(packet);
     }
 }
 
@@ -911,8 +912,10 @@ impl IndexLfsr {
     /// Generate a random 24-bit nonzero integer
     fn random_index() -> u32 {
         const LFSR_MAX: u32 = 0xff_ffff; // 24-bit seed
+        let rng = SystemRandom::new();
         loop {
-            let i = rand::rng().next_u32() & LFSR_MAX;
+            let bytes: [u8; 4] = generate(&rng).unwrap().expose();
+            let i = u32::from_ne_bytes(bytes) & LFSR_MAX;
             if i > 0 {
                 // LFSR seed must be non-zero
                 return i;

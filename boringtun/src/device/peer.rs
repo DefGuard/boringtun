@@ -82,10 +82,6 @@ impl Peer {
         self.endpoint.read()
     }
 
-    pub(crate) fn endpoint_mut(&self) -> parking_lot::RwLockWriteGuard<'_, Endpoint> {
-        self.endpoint.write()
-    }
-
     pub fn shutdown_endpoint(&self) {
         if let Some(conn) = self.endpoint.write().conn.take() {
             tracing::info!("Disconnecting from endpoint");
@@ -94,6 +90,10 @@ impl Peer {
     }
 
     pub fn set_endpoint(&self, addr: SocketAddr) -> bool {
+        // Hot path: the address rarely changes, so check under the read lock first.
+        if self.endpoint.read().addr == Some(addr) {
+            return false;
+        }
         let mut endpoint = self.endpoint.write();
         if endpoint.addr == Some(addr) {
             false
@@ -112,7 +112,7 @@ impl Peer {
         &self,
         port: u16,
         #[allow(unused)] fwmark: Option<u32>,
-    ) -> Result<socket2::Socket, Error> {
+    ) -> Result<(socket2::Socket, SocketAddr), Error> {
         let mut endpoint = self.endpoint.write();
 
         if endpoint.conn.is_some() {
@@ -148,7 +148,7 @@ impl Peer {
 
         endpoint.conn = Some(udp_conn.try_clone().unwrap());
 
-        Ok(udp_conn)
+        Ok((udp_conn, addr))
     }
 
     pub fn is_allowed_ip<I: Into<IpAddr>>(&self, addr: I) -> bool {

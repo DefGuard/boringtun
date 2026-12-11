@@ -9,9 +9,8 @@ mod tests {
         device::{DeviceConfig, DeviceHandle},
         x25519::{PublicKey, StaticSecret},
     };
-    use base64::encode as base64encode;
+    use base64::prelude::*;
     use hex::encode;
-    use rand_core::Rng;
     use ring::rand::{SecureRandom, SystemRandom};
     use std::{
         fmt::Write as _,
@@ -21,7 +20,7 @@ mod tests {
         process::Command,
         sync::{
             Arc,
-            sync::atomic::{AtomicUsize, Ordering},
+            atomic::{AtomicUsize, Ordering},
         },
         thread,
     };
@@ -116,11 +115,19 @@ mod tests {
             // The local endpoint port is the remote listen port
             let _ = writeln!(conf, "ListenPort = {}", self.endpoint.port());
             // HACK: this should consume the key so it can't be reused instead of cloning and serializing
-            let _ = writeln!(conf, "PrivateKey = {}", base64encode(self.key.to_bytes()));
+            let _ = writeln!(
+                conf,
+                "PrivateKey = {}",
+                BASE64_STANDARD.encode(self.key.to_bytes())
+            );
 
             // We are the peer
             let _ = writeln!(conf, "[Peer]");
-            let _ = writeln!(conf, "PublicKey = {}", base64encode(local_key.as_bytes()));
+            let _ = writeln!(
+                conf,
+                "PublicKey = {}",
+                BASE64_STANDARD.encode(local_key.as_bytes())
+            );
             let _ = writeln!(conf, "AllowedIPs = {}", local_addr);
             let _ = write!(conf, "Endpoint = 127.0.0.1:{}", local_port);
 
@@ -429,7 +436,7 @@ mod tests {
         }
 
         /// Assign a private_key to the interface
-        fn wg_set_key(&self, key: StaticSecret) -> String {
+        fn wg_set_key(&self, key: &StaticSecret) -> String {
             self.wg_set(&format!("private_key={}", encode(key.to_bytes())))
         }
 
@@ -488,7 +495,7 @@ mod tests {
         let wg = WGHandle::init("192.0.2.0".parse().unwrap(), "::2".parse().unwrap());
         assert!(wg.wg_get().ends_with("errno=0\n\n"));
         assert_eq!(wg.wg_set_port(port), "errno=0\n\n");
-        assert_eq!(wg.wg_set_key(private_key), "errno=0\n\n");
+        assert_eq!(wg.wg_set_key(&private_key), "errno=0\n\n");
 
         // Check that the response matches what we expect
         assert_eq!(
@@ -568,7 +575,7 @@ mod tests {
         );
 
         assert_eq!(wg.wg_set_port(port), "errno=0\n\n");
-        assert_eq!(wg.wg_set_key(private_key), "errno=0\n\n");
+        assert_eq!(wg.wg_set_key(&private_key), "errno=0\n\n");
 
         // Create a new peer whose endpoint is on this machine
         let mut peer = Peer::new(
@@ -604,7 +611,7 @@ mod tests {
         let mut wg = WGHandle::init(addr_v4, addr_v6);
 
         assert_eq!(wg.wg_set_port(port), "errno=0\n\n");
-        assert_eq!(wg.wg_set_key(private_key), "errno=0\n\n");
+        assert_eq!(wg.wg_set_key(&private_key), "errno=0\n\n");
 
         // Create a new peer whose endpoint is on this machine
         let mut peer = Peer::new(
@@ -640,7 +647,7 @@ mod tests {
         let mut wg = WGHandle::init(addr_v4, addr_v6);
 
         assert_eq!(wg.wg_set_port(port), "errno=0\n\n");
-        assert_eq!(wg.wg_set_key(private_key), "errno=0\n\n");
+        assert_eq!(wg.wg_set_key(&private_key), "errno=0\n\n");
 
         let mut peer = Peer::new(
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), next_port()),
@@ -676,7 +683,7 @@ mod tests {
         let mut wg = WGHandle::init(addr_v4, addr_v6);
 
         assert_eq!(wg.wg_set_port(port), "errno=0\n\n");
-        assert_eq!(wg.wg_set_key(private_key), "errno=0\n\n");
+        assert_eq!(wg.wg_set_key(&private_key), "errno=0\n\n");
 
         let mut peer = Peer::new(
             SocketAddr::new(
@@ -726,7 +733,7 @@ mod tests {
         );
 
         assert_eq!(wg.wg_set_port(port), "errno=0\n\n");
-        assert_eq!(wg.wg_set_key(private_key), "errno=0\n\n");
+        assert_eq!(wg.wg_set_key(&private_key), "errno=0\n\n");
 
         let mut peer = Peer::new(
             SocketAddr::new(
@@ -764,7 +771,7 @@ mod tests {
         let mut wg = WGHandle::init(addr_v4, addr_v6);
 
         assert_eq!(wg.wg_set_port(port), "errno=0\n\n");
-        assert_eq!(wg.wg_set_key(private_key), "errno=0\n\n");
+        assert_eq!(wg.wg_set_key(&private_key), "errno=0\n\n");
 
         for _ in 0..5 {
             // Create a new peer whose endpoint is on this machine
@@ -815,7 +822,7 @@ mod tests {
         let mut wg = WGHandle::init(addr_v4, addr_v6);
 
         assert_eq!(wg.wg_set_port(port), "errno=0\n\n");
-        assert_eq!(wg.wg_set_key(private_key), "errno=0\n\n");
+        assert_eq!(wg.wg_set_key(&private_key), "errno=0\n\n");
 
         for _ in 0..5 {
             // Create a new peer whose endpoint is on this machine
