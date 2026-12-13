@@ -59,8 +59,8 @@ use tun::TunSocket;
 
 use crate::{
     noise::{
-        Packet, Tunn, TunnResult, errors::WireGuardError, handshake::parse_handshake_anon,
-        rate_limiter::RateLimiter,
+        DATA_OVERHEAD_SZ, Packet, PacketData, Tunn, TunnResult, errors::WireGuardError,
+        handshake::parse_handshake_anon, rate_limiter::RateLimiter,
     },
     x25519,
 };
@@ -265,12 +265,14 @@ impl DeviceHandle {
             let mut device_lock = device.read();
             let queue = Arc::clone(&device_lock.queue);
 
+            let mut prev = None;
             loop {
-                match queue.wait() {
+                match queue.wait(prev.take()) {
                     WaitResult::Ok(handler) => {
                         let action = (*handler)(&mut device_lock, &mut thread_local);
                         match action {
-                            Action::Continue => {}
+                            Action::Continue => prev = Some(handler),
+                            // Dropping the guard re-enables its event before the writer runs.
                             Action::Yield => break,
                             Action::Exit => {
                                 device_lock.trigger_exit();
@@ -452,6 +454,7 @@ impl Device {
         udp_sock4.set_reuse_address(true)?;
         udp_sock4.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port).into())?;
         udp_sock4.set_nonblocking(true)?;
+        set_socket_buffers(&udp_sock4);
 
         if port == 0 {
             // Random port was assigned
@@ -462,6 +465,7 @@ impl Device {
         udp_sock6.set_reuse_address(true)?;
         udp_sock6.bind(&SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, port, 0, 0).into())?;
         udp_sock6.set_nonblocking(true)?;
+        set_socket_buffers(&udp_sock6);
 
         self.register_udp_handler(udp_sock4.try_clone().unwrap())?;
         self.register_udp_handler(udp_sock6.try_clone().unwrap())?;
@@ -510,11 +514,9 @@ impl Device {
             sock.set_mark(mark)?;
         }
 
-        // Then on all currently connected sockets
+        // Connected sockets fixed their route at connect; the next packet reconnects them.
         for peer in self.peers.values() {
-            if let Some(ref sock) = peer.read().endpoint().conn {
-                sock.set_mark(mark)?;
-            }
+            peer.read().shutdown_endpoint();
         }
 
         Ok(())
@@ -659,7 +661,20 @@ impl Device {
 
                     let Some(peer) = peer else { continue };
 
-                    match decapsulate_verified(peer, parsed_packet, &mut t.dst_buf[..]) {
+                    let result = match parsed_packet {
+                        Packet::PacketData(PacketData {
+                            receiver_idx,
+                            counter,
+                            ..
+                        }) => decapsulate_data(
+                            peer,
+                            receiver_idx,
+                            counter,
+                            &mut t.src_buf[..packet_len],
+                        ),
+                        packet => handle_verified_packet(peer, packet, &mut t.dst_buf),
+                    };
+                    match result {
                         TunnResult::Done => {}
                         TunnResult::Err(_) => continue,
                         TunnResult::WriteToNetwork(packet) => {
@@ -722,8 +737,8 @@ impl Device {
                     match decapsulate_datagram(
                         &peer,
                         peer_addr,
-                        &t.src_buf[..read_bytes],
-                        &mut t.dst_buf[..],
+                        &mut t.src_buf[..read_bytes],
+                        &mut t.dst_buf,
                     ) {
                         TunnResult::Done => {}
                         TunnResult::Err(e) => {
@@ -764,14 +779,18 @@ impl Device {
                 // * Determine peer based on packet destination ip
                 // * Encapsulate the packet for the given peer
                 // * Send encapsulated packet to the peer's endpoint
-                let mtu = d.mtu.load(Ordering::Relaxed);
+                let mtu = d
+                    .mtu
+                    .load(Ordering::Relaxed)
+                    .min(MAX_UDP_SIZE - DATA_OVERHEAD_SZ);
 
                 let udp4 = d.udp4.as_ref().expect("Not connected");
                 let udp6 = d.udp6.as_ref().expect("Not connected");
 
                 let peers = &d.peers_by_ip;
                 for _ in 0..MAX_ITR {
-                    let src = match iface.read(&mut t.src_buf[..mtu]) {
+                    // Read past the header space so the packet can be encrypted where it lies.
+                    let src = match iface.read(&mut t.src_buf[Tunn::payload_range(mtu)]) {
                         Ok(src) => src,
                         Err(Error::IfaceRead(e)) => {
                             let ek = e.kind();
@@ -787,6 +806,7 @@ impl Device {
                         }
                     };
 
+                    let len = src.len();
                     let Some(dst_addr) = Tunn::dst_address(src) else {
                         continue;
                     };
@@ -796,16 +816,16 @@ impl Device {
                     };
 
                     let mut peer = peer_lock.read();
-                    let result = if let Some(packet) = peer
-                        .tunnel
-                        .encapsulate_with_session(src, &mut t.dst_buf[..])
+                    let result = if let Some(packet) =
+                        peer.tunnel.encapsulate_in_place(&mut t.src_buf, len)
                     {
                         TunnResult::WriteToNetwork(packet)
                     } else {
                         // Queueing and handshaking need the write lock.
                         drop(peer);
                         let mut writer = peer_lock.write();
-                        let result = writer.tunnel.encapsulate(src, &mut t.dst_buf[..]);
+                        let src = &t.src_buf[Tunn::payload_range(len)];
+                        let result = writer.tunnel.encapsulate(src, &mut t.dst_buf);
                         peer = RwLockWriteGuard::downgrade(writer);
                         result
                     };
@@ -838,6 +858,48 @@ impl Device {
     }
 }
 
+/// Same as wireguard-go; large buffers absorb bursts while one thread drains the socket.
+const SOCKET_BUFFER_SIZE: usize = 7 << 20;
+
+/// Best effort: raises the socket's buffers as far as the system allows.
+pub(crate) fn set_socket_buffers(sock: &socket2::Socket) {
+    #[cfg(target_os = "linux")]
+    let (rcv_force, snd_force) = (Some(libc::SO_RCVBUFFORCE), Some(libc::SO_SNDBUFFORCE));
+    #[cfg(not(target_os = "linux"))]
+    let (rcv_force, snd_force) = (None, None);
+
+    raise_socket_buffer(sock, rcv_force, |size| sock.set_recv_buffer_size(size));
+    raise_socket_buffer(sock, snd_force, |size| sock.set_send_buffer_size(size));
+}
+
+fn raise_socket_buffer(
+    sock: &socket2::Socket,
+    force_opt: Option<libc::c_int>,
+    set: impl Fn(usize) -> io::Result<()>,
+) {
+    // Root may exceed net.core.{r,w}mem_max, which otherwise silently caps the size.
+    if let Some(opt) = force_opt {
+        let size = SOCKET_BUFFER_SIZE as libc::c_int;
+        let ret = unsafe {
+            libc::setsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                opt,
+                (&raw const size).cast(),
+                std::mem::size_of_val(&size) as libc::socklen_t,
+            )
+        };
+        if ret == 0 {
+            return;
+        }
+    }
+    // macOS rejects sizes above kern.ipc.maxsockbuf instead of capping them, so halve until accepted.
+    let mut size = SOCKET_BUFFER_SIZE;
+    while set(size).is_err() && size > 1 << 16 {
+        size /= 2;
+    }
+}
+
 /// Drops packets from IPs the peer isn't allowed to use.
 fn filter_allowed_ips<'a>(peer: &Peer, result: TunnResult<'a>) -> TunnResult<'a> {
     match result {
@@ -847,33 +909,46 @@ fn filter_allowed_ips<'a>(peer: &Peer, result: TunnResult<'a>) -> TunnResult<'a>
     }
 }
 
-/// Decapsulates a packet that passed the rate limiter.
-/// Data packets take only the read lock, so threads decrypt in parallel.
-fn decapsulate_verified<'a>(
+/// Decrypts a data packet in its receive buffer.
+/// Takes only the read lock, so threads decrypt in parallel.
+fn decapsulate_data<'a>(
+    peer: &RwLock<Peer>,
+    receiver_idx: u32,
+    counter: u64,
+    datagram: &'a mut [u8],
+) -> TunnResult<'a> {
+    let p = peer.read();
+    let result = p
+        .tunnel
+        .decapsulate_data_in_place(receiver_idx, counter, datagram);
+    filter_allowed_ips(&p, result)
+}
+
+/// Handles a handshake or cookie packet that passed the rate limiter.
+fn handle_verified_packet<'a>(
     peer: &RwLock<Peer>,
     packet: Packet<'_>,
     dst: &'a mut [u8],
 ) -> TunnResult<'a> {
-    if let Packet::PacketData(data) = &packet {
-        let p = peer.read();
-        filter_allowed_ips(&p, p.tunnel.decapsulate_data(data, dst))
-    } else {
-        let mut p = peer.write();
-        let result = p.tunnel.handle_verified_packet(packet, dst);
-        filter_allowed_ips(&p, result)
-    }
+    let mut p = peer.write();
+    let result = p.tunnel.handle_verified_packet(packet, dst);
+    filter_allowed_ips(&p, result)
 }
 
 /// Decapsulates a datagram from a peer's connected socket.
 fn decapsulate_datagram<'a>(
     peer: &RwLock<Peer>,
     src_addr: IpAddr,
-    datagram: &[u8],
+    datagram: &'a mut [u8],
     dst: &'a mut [u8],
 ) -> TunnResult<'a> {
     match Tunn::parse_incoming_packet(datagram) {
         // The rate limiter only checks handshakes.
-        Ok(packet @ Packet::PacketData(_)) => decapsulate_verified(peer, packet, dst),
+        Ok(Packet::PacketData(PacketData {
+            receiver_idx,
+            counter,
+            ..
+        })) => decapsulate_data(peer, receiver_idx, counter, datagram),
         Ok(_) => {
             let mut p = peer.write();
             let result = p.tunnel.decapsulate(Some(src_addr), datagram, dst);
@@ -943,5 +1018,21 @@ impl Default for IndexLfsr {
             lfsr: seed,
             mask: Self::random_index(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn socket_buffers_are_raised() {
+        let sock = socket2::Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+        let before = sock.recv_buffer_size().unwrap();
+        set_socket_buffers(&sock);
+        assert!(sock.recv_buffer_size().unwrap() >= before);
+        // The default kern.ipc.maxsockbuf (8 MiB) admits the full size.
+        #[cfg(target_os = "macos")]
+        assert!(sock.recv_buffer_size().unwrap() >= SOCKET_BUFFER_SIZE);
     }
 }

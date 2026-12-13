@@ -12,6 +12,7 @@ use std::{
     collections::VecDeque,
     convert::{TryFrom, TryInto},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    ops::Range,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -89,9 +90,10 @@ const DATA: MessageType = 4;
 const HANDSHAKE_INIT_SZ: usize = 148;
 const HANDSHAKE_RESP_SZ: usize = 92;
 const COOKIE_REPLY_SZ: usize = 64;
-const DATA_OVERHEAD_SZ: usize = 32;
 /// Size of a packet header: 4-byte type + 4-byte receiver index + 8-byte counter.
 const DATA_MSG_HEADER_SZ: usize = 16;
+const AEAD_SIZE: usize = 16;
+pub(crate) const DATA_OVERHEAD_SZ: usize = DATA_MSG_HEADER_SZ + AEAD_SIZE;
 
 #[derive(Debug)]
 pub struct HandshakeInit<'a> {
@@ -119,7 +121,7 @@ pub struct PacketCookieReply<'a> {
 #[derive(Debug)]
 pub struct PacketData<'a> {
     pub receiver_idx: u32,
-    counter: u64,
+    pub(crate) counter: u64,
     encrypted_encapsulated_packet: &'a [u8],
 }
 
@@ -271,32 +273,47 @@ impl Tunn {
         self.format_handshake_initiation(dst, false)
     }
 
-    /// Encrypts with the current session; returns `None` if there is none.
+    /// Encrypts the `len`-byte packet at `buf[Tunn::payload_range(len)]` in place with the
+    /// current session; returns `None` if there is none.
     ///
     /// # Panics
-    /// Panics if dst buffer is too small: it must hold at least src.len() + 32 bytes.
-    pub(crate) fn encapsulate_with_session<'a>(
+    /// Panics if buf is shorter than len + 32 bytes.
+    pub(crate) fn encapsulate_in_place<'a>(
         &self,
-        src: &[u8],
-        dst: &'a mut [u8],
+        buf: &'a mut [u8],
+        len: usize,
     ) -> Option<&'a mut [u8]> {
-        let len = self.encapsulate_len(src, dst)?;
-        Some(&mut dst[..len])
+        let n = self.seal(self.current_session()?, buf, len);
+        Some(&mut buf[..n])
+    }
+
+    /// Where [`Tunn::encapsulate_in_place`] expects a `len`-byte packet.
+    pub(crate) const fn payload_range(len: usize) -> Range<usize> {
+        DATA_MSG_HEADER_SZ..DATA_MSG_HEADER_SZ + len
     }
 
     // Returns a length so `encapsulate` can reuse `dst` on `None`.
     fn encapsulate_len(&self, src: &[u8], dst: &mut [u8]) -> Option<usize> {
+        let session = self.current_session()?;
+        dst[Self::payload_range(src.len())].copy_from_slice(src);
+        Some(self.seal(session, dst, src.len()))
+    }
+
+    fn current_session(&self) -> Option<&session::Session> {
         let current = self.current.load(Ordering::Relaxed);
-        let session = self.sessions[current % N_SESSIONS].as_ref()?;
-        let len = session.format_packet_data(src, dst).len();
+        self.sessions[current % N_SESSIONS].as_ref()
+    }
+
+    fn seal(&self, session: &session::Session, buf: &mut [u8], len: usize) -> usize {
+        let n = session.seal(buf, len);
         self.timer_tick(TimerName::TimeLastPacketSent);
         // Exclude KeepAlive packets from timer update.
-        if !src.is_empty() {
+        if len != 0 {
             self.timer_tick(TimerName::TimeLastDataPacketSent);
         }
         // Include KeepAlive packets in the statistics.
-        self.tx_bytes.fetch_add(len, Ordering::Relaxed);
-        Some(len)
+        self.tx_bytes.fetch_add(n, Ordering::Relaxed);
+        n
     }
 
     /// Receives a UDP datagram from the network and parses it.
@@ -393,7 +410,8 @@ impl Tunn {
         }
         let session = self.handshake.receive_handshake_response(p)?;
 
-        let keepalive_packet = session.format_packet_data(&[], dst);
+        let n = session.seal(dst, 0);
+        let keepalive_packet = &mut dst[..n];
         // Store new session in ring buffer
         let l_idx = session.local_index();
         let index = l_idx % N_SESSIONS;
@@ -443,13 +461,15 @@ impl Tunn {
         }
     }
 
-    /// Decrypts a data packet with shared access.
-    pub(crate) fn decapsulate_data<'a>(
+    /// Decrypts a data packet in its own buffer, with shared access.
+    /// `receiver_idx` and `counter` come from the [`PacketData`] parsed from `datagram`.
+    pub(crate) fn decapsulate_data_in_place<'a>(
         &self,
-        packet: &PacketData,
-        dst: &'a mut [u8],
+        receiver_idx: u32,
+        counter: u64,
+        datagram: &'a mut [u8],
     ) -> TunnResult<'a> {
-        self.handle_data(packet, dst)
+        self.open(receiver_idx, counter, &mut datagram[DATA_MSG_HEADER_SZ..])
             .unwrap_or_else(TunnResult::from)
     }
 
@@ -458,7 +478,24 @@ impl Tunn {
         packet: &PacketData,
         dst: &'a mut [u8],
     ) -> Result<TunnResult<'a>, WireGuardError> {
-        let r_idx = packet.receiver_idx as usize;
+        let ciphertext = packet.encrypted_encapsulated_packet;
+        // This is a very incorrect use of the library, therefore panic and not error
+        assert!(
+            dst.len() >= ciphertext.len(),
+            "The destination buffer is too small"
+        );
+        let dst = &mut dst[..ciphertext.len()];
+        dst.copy_from_slice(ciphertext);
+        self.open(packet.receiver_idx, packet.counter, dst)
+    }
+
+    fn open<'a>(
+        &self,
+        receiver_idx: u32,
+        counter: u64,
+        ciphertext: &'a mut [u8],
+    ) -> Result<TunnResult<'a>, WireGuardError> {
+        let r_idx = receiver_idx as usize;
         let idx = r_idx % N_SESSIONS;
 
         // Get the (probably) right session
@@ -468,7 +505,7 @@ impl Tunn {
                 tracing::trace!(message = "No current session available", remote_idx = r_idx);
                 WireGuardError::NoCurrentSession
             })?;
-            session.receive_packet_data(packet, dst)?
+            session.open(receiver_idx, counter, ciphertext)?
         };
 
         self.set_current_session(r_idx);
@@ -864,11 +901,13 @@ mod tests {
             let handles = (0..THREADS)
                 .map(|_| {
                     s.spawn(|| {
-                        let mut dst = [0u8; 1024];
+                        let mut buf = [0u8; 1024];
+                        let len = sent_packet_buf.len();
                         (0..PER_THREAD)
                             .map(|_| {
+                                buf[Tunn::payload_range(len)].copy_from_slice(&sent_packet_buf);
                                 my_tun
-                                    .encapsulate_with_session(&sent_packet_buf, &mut dst)
+                                    .encapsulate_in_place(&mut buf, len)
                                     .expect("session is established")
                                     .to_vec()
                             })
@@ -894,14 +933,18 @@ mod tests {
                 let their_tun = &their_tun;
                 let sent_packet_buf = &sent_packet_buf;
                 s.spawn(move || {
-                    let mut dst = [0u8; 1024];
                     for packet in chunk {
-                        let Ok(Packet::PacketData(data)) = Tunn::parse_incoming_packet(packet)
+                        let mut packet = packet.clone();
+                        let Ok(Packet::PacketData(PacketData {
+                            receiver_idx,
+                            counter,
+                            ..
+                        })) = Tunn::parse_incoming_packet(&packet)
                         else {
                             panic!("not a data packet");
                         };
                         let TunnResult::WriteToTunnelV4(recv, _) =
-                            their_tun.decapsulate_data(&data, &mut dst)
+                            their_tun.decapsulate_data_in_place(receiver_idx, counter, &mut packet)
                         else {
                             panic!("decryption failed");
                         };

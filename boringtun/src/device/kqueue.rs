@@ -34,7 +34,7 @@ pub struct EventPoll<H: Sized> {
 
 /// A type that hold a reference to a triggered Event
 /// While an EventGuard exists for a given Event, it will not be triggered by any other thread
-/// Once the EventGuard goes out of scope, the underlying Event will be re-enabled
+/// Once the EventGuard is dropped or passed back to wait(), the underlying Event is re-enabled
 pub struct EventGuard<'a, H> {
     kqueue: RawFd,
     event: &'a Event<H>,
@@ -189,7 +189,9 @@ impl<H: Send + Sync> EventPoll<H> {
     /// is triggered, a single caller thread gets the handler for that event.
     /// In case a notifier is triggered, all waiting threads will receive the same
     /// handler.
-    pub fn wait(&'_ self) -> WaitResult<'_, H> {
+    /// `prev` is the guard of the previously handled event: its re-enable is sent with the wait,
+    /// saving a syscall per wake-up.
+    pub fn wait<'a>(&'a self, prev: Option<EventGuard<'a, H>>) -> WaitResult<'a, H> {
         let mut event = kevent {
             ident: 0,
             filter: 0,
@@ -201,8 +203,23 @@ impl<H: Send + Sync> EventPoll<H> {
             ext: [0u64; 4],
         };
 
-        if unsafe { kevent(self.kqueue, null(), 0, &raw mut event, 1, null()) } == -1 {
-            return WaitResult::Error(io::Error::last_os_error().to_string());
+        let change = prev.map(|guard| {
+            let kev = guard.event.event;
+            std::mem::forget(guard);
+            kev
+        });
+        let changes = change.as_ref().map_or(null(), std::ptr::from_ref);
+        let mut n_changes = i32::from(change.is_some());
+
+        loop {
+            if unsafe { kevent(self.kqueue, changes, n_changes, &raw mut event, 1, null()) } == -1 {
+                return WaitResult::Error(io::Error::last_os_error().to_string());
+            }
+            n_changes = 0;
+            // A failed change (e.g. the event was cancelled meanwhile) is reported in place of an event.
+            if event.flags & EV_ERROR == 0 {
+                break;
+            }
         }
 
         let event_data = unsafe { event.udata.cast::<Event<H>>().as_ref().unwrap() };
@@ -377,5 +394,32 @@ impl<H> EventGuard<'_, H> {
     #[must_use]
     pub fn fd(&self) -> i32 {
         -1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::{fd::AsRawFd, unix::net::UnixDatagram};
+
+    use super::*;
+
+    fn value(result: WaitResult<'_, u32>) -> (u32, EventGuard<'_, u32>) {
+        match result {
+            WaitResult::Ok(guard) => (*guard, guard),
+            _ => panic!("unexpected wait result"),
+        }
+    }
+
+    #[test]
+    fn rearm_is_sent_with_next_wait() {
+        let poll = EventPoll::new().unwrap();
+        let (tx, rx) = UnixDatagram::pair().unwrap();
+        poll.new_event(rx.as_raw_fd(), 1).unwrap();
+        tx.send(b"x").unwrap();
+
+        // Data is left unread, so the event fires again only if it was re-enabled.
+        let (first, guard) = value(poll.wait(None));
+        assert_eq!(first, 1);
+        assert_eq!(value(poll.wait(Some(guard))).0, 1);
     }
 }

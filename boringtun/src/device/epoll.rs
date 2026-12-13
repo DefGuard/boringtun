@@ -219,7 +219,9 @@ impl<H: Sync + Send> EventPoll<H> {
     /// is triggered, a single caller thread gets the handler for that event.
     /// In case a notifier is triggered, all waiting threads will receive the same
     /// handler.
-    pub fn wait(&self) -> WaitResult<'_, H> {
+    /// `prev` is the guard of the previously handled event; epoll re-arms it on drop.
+    pub fn wait<'a>(&'a self, prev: Option<EventGuard<'a, H>>) -> WaitResult<'a, H> {
+        drop(prev);
         let mut event = epoll_event { events: 0, u64: 0 };
         match unsafe { epoll_wait(self.epoll, &raw mut event, 1, -1) } {
             -1 => return WaitResult::Error(io::Error::last_os_error().to_string()),
