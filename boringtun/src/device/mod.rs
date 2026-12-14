@@ -42,7 +42,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     os::unix::io::AsRawFd,
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
@@ -445,9 +445,7 @@ impl Device {
             unsafe { self.queue.clear_event_by_fd(s.as_raw_fd()) };
         }
 
-        for peer in self.peers.values() {
-            peer.read().shutdown_endpoint();
-        }
+        self.shutdown_endpoints();
 
         // Then open new sockets and bind to the port
         let udp_sock4 = socket2::Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
@@ -515,11 +513,15 @@ impl Device {
         }
 
         // Connected sockets fixed their route at connect; the next packet reconnects them.
+        self.shutdown_endpoints();
+
+        Ok(())
+    }
+
+    fn shutdown_endpoints(&self) {
         for peer in self.peers.values() {
             peer.read().shutdown_endpoint();
         }
-
-        Ok(())
     }
 
     fn clear_peers(&mut self) {
@@ -693,13 +695,14 @@ impl Device {
 
                     // This packet was OK, that means we want to create a connected socket for this peer
                     let p = peer.read();
-                    let endpoint_changed = p.set_endpoint(addr.as_socket().unwrap());
+                    // Record the endpoint even when connected sockets are off.
+                    let connect = p.set_endpoint(addr.as_socket().unwrap(), d.fwmark);
                     // The endpoint may change concurrently; trust the connected address.
                     if d.config.use_connected_socket
-                        && (endpoint_changed || p.endpoint().conn.is_none())
+                        && connect
                         && let Ok((sock, connected)) = p.connect_endpoint(d.listen_port, d.fwmark)
                     {
-                        d.register_conn_handler(Arc::clone(peer), sock, connected.ip())
+                        d.register_conn_handler(Arc::downgrade(peer), sock, connected.ip())
                             .unwrap();
                     }
 
@@ -716,7 +719,7 @@ impl Device {
 
     fn register_conn_handler(
         &self,
-        peer: Arc<RwLock<Peer>>,
+        peer: Weak<RwLock<Peer>>,
         udp: socket2::Socket,
         peer_addr: IpAddr,
     ) -> Result<(), Error> {
@@ -726,6 +729,10 @@ impl Device {
                 // The conn_handler handles packet received from a connected UDP socket, associated
                 // with a known peer, this saves us the hustle of finding the right peer. If another
                 // peer gets the same ip, it will be ignored until the socket does not expire.
+                // Dropping a removed peer shuts this socket down, ending the event.
+                let Some(peer) = peer.upgrade() else {
+                    return Action::Continue;
+                };
                 let iface = &t.iface;
                 let mut iter = MAX_ITR;
 
@@ -1024,6 +1031,31 @@ impl Default for IndexLfsr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Connects `peer` like the UDP handler does; the returned socket keeps the event alive.
+    fn connected_event(peer: &RwLock<Peer>) -> (EventPoll<u32>, socket2::Socket) {
+        let (conn, _) = peer.read().connect_endpoint(0, None).unwrap();
+        let poll = EventPoll::new().unwrap();
+        poll.new_event(conn.as_raw_fd(), 1).unwrap();
+        (poll, conn)
+    }
+
+    #[test]
+    fn shutdown_endpoint_retires_connected_event() {
+        let peer = RwLock::new(peer::test_peer(1, Some("127.0.0.1:9".parse().unwrap())));
+        let (poll, _conn) = connected_event(&peer);
+        peer.read().shutdown_endpoint();
+        assert!(matches!(poll.wait(None), WaitResult::EoF(_)));
+    }
+
+    #[test]
+    fn dropped_peer_retires_connected_event() {
+        // As after replace_peers.
+        let peer = RwLock::new(peer::test_peer(1, Some("127.0.0.1:9".parse().unwrap())));
+        let (poll, _conn) = connected_event(&peer);
+        drop(peer);
+        assert!(matches!(poll.wait(None), WaitResult::EoF(_)));
+    }
 
     #[test]
     fn socket_buffers_are_raised() {
