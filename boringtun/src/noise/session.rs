@@ -9,7 +9,10 @@ use std::{
 use parking_lot::Mutex;
 use ring::aead::{Aad, LessSafeKey, Nonce};
 
-use super::{PacketData, errors::WireGuardError, handshake::chacha20_key};
+use super::{
+    AEAD_SIZE, DATA_MSG_HEADER_SZ, DATA_OVERHEAD_SZ, errors::WireGuardError,
+    handshake::chacha20_key,
+};
 
 pub struct Session {
     pub(crate) receiving_index: u32,
@@ -29,11 +32,6 @@ impl fmt::Debug for Session {
         )
     }
 }
-
-/// Where encrypted data resides in a data packet
-const DATA_OFFSET: usize = 16;
-/// The overhead of the AEAD
-const AEAD_SIZE: usize = 16;
 
 // Receiving buffer constants
 const WORD_SIZE: u64 = 64;
@@ -201,82 +199,60 @@ impl Session {
         ret
     }
 
-    /// src - an IP packet from the interface
-    /// dst - pre-allocated space to hold the encapsulating UDP packet to send over the network
-    /// returns the size of the formatted packet
-    pub(super) fn format_packet_data<'a>(&self, src: &[u8], dst: &'a mut [u8]) -> &'a mut [u8] {
+    /// Encrypts the `len`-byte packet after the header in place; returns the datagram length.
+    pub(super) fn seal(&self, buf: &mut [u8], len: usize) -> usize {
         assert!(
-            (dst.len() >= src.len() + super::DATA_OVERHEAD_SZ),
+            (buf.len() >= len + DATA_OVERHEAD_SZ),
             "The destination buffer is too small: {} >= {}",
-            dst.len(),
-            src.len() + super::DATA_OVERHEAD_SZ
+            buf.len(),
+            len + DATA_OVERHEAD_SZ
         );
-
         let sending_key_counter = self.sending_key_counter.fetch_add(1, Ordering::Relaxed) as u64;
 
-        let (message_type, rest) = dst.split_at_mut(4);
-        let (receiver_index, rest) = rest.split_at_mut(4);
-        let (counter, data) = rest.split_at_mut(8);
-
-        message_type.copy_from_slice(&super::DATA.to_le_bytes());
-        receiver_index.copy_from_slice(&self.sending_index.to_le_bytes());
-        counter.copy_from_slice(&sending_key_counter.to_le_bytes());
+        buf[0..4].copy_from_slice(&super::DATA.to_le_bytes());
+        buf[4..8].copy_from_slice(&self.sending_index.to_le_bytes());
+        buf[8..16].copy_from_slice(&sending_key_counter.to_le_bytes());
 
         // TODO: spec requires padding to 16 bytes, but actually works fine without it
-        let n = {
-            let mut nonce = [0u8; 12];
-            nonce[4..12].copy_from_slice(&sending_key_counter.to_le_bytes());
-            data[..src.len()].copy_from_slice(src);
-            self.sender
-                .seal_in_place_separate_tag(
-                    Nonce::assume_unique_for_key(nonce),
-                    Aad::from(&[]),
-                    &mut data[..src.len()],
-                )
-                .map(|tag| {
-                    data[src.len()..src.len() + AEAD_SIZE].copy_from_slice(tag.as_ref());
-                    src.len() + AEAD_SIZE
-                })
-                .unwrap()
-        };
+        let mut nonce = [0u8; 12];
+        nonce[4..12].copy_from_slice(&sending_key_counter.to_le_bytes());
+        let (data, tag) = buf[DATA_MSG_HEADER_SZ..].split_at_mut(len);
+        let sealed = self
+            .sender
+            .seal_in_place_separate_tag(Nonce::assume_unique_for_key(nonce), Aad::from(&[]), data)
+            .unwrap();
+        tag[..AEAD_SIZE].copy_from_slice(sealed.as_ref());
 
-        &mut dst[..DATA_OFFSET + n]
+        len + DATA_OVERHEAD_SZ
     }
 
-    /// packet - a data packet we received from the network
-    /// dst - pre-allocated space to hold the encapsulated IP packet, to send to the interface
-    ///       dst will always take less space than src
-    /// return the size of the encapsulated packet on success
-    pub(super) fn receive_packet_data<'a>(
+    /// Decrypts `ciphertext` (payload plus tag) in place and returns the plaintext.
+    pub(super) fn open<'a>(
         &self,
-        packet: &PacketData,
-        dst: &'a mut [u8],
+        receiver_idx: u32,
+        counter: u64,
+        ciphertext: &'a mut [u8],
     ) -> Result<&'a mut [u8], WireGuardError> {
-        let ct_len = packet.encrypted_encapsulated_packet.len();
-        // This is a very incorrect use of the library, therefore panic and not error
-        assert!((dst.len() >= ct_len), "The destination buffer is too small");
-        if packet.receiver_idx != self.receiving_index {
+        if receiver_idx != self.receiving_index {
             return Err(WireGuardError::WrongIndex);
         }
         // Don't reuse counters, in case this is a replay attack we want to quickly check the counter without running expensive decryption
-        self.receiving_counter_quick_check(packet.counter)?;
+        self.receiving_counter_quick_check(counter)?;
 
-        let ret = {
-            let mut nonce = [0u8; 12];
-            nonce[4..12].copy_from_slice(&packet.counter.to_le_bytes());
-            dst[..ct_len].copy_from_slice(packet.encrypted_encapsulated_packet);
-            self.receiver
-                .open_in_place(
-                    Nonce::assume_unique_for_key(nonce),
-                    Aad::from(&[]),
-                    &mut dst[..ct_len],
-                )
-                .map_err(|_| WireGuardError::InvalidAeadTag)?
-        };
+        let mut nonce = [0u8; 12];
+        nonce[4..12].copy_from_slice(&counter.to_le_bytes());
+        let plaintext = self
+            .receiver
+            .open_in_place(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(&[]),
+                ciphertext,
+            )
+            .map_err(|_| WireGuardError::InvalidAeadTag)?;
 
         // After decryption is done, check counter again, and mark as received
-        self.receiving_counter_mark(packet.counter)?;
-        Ok(ret)
+        self.receiving_counter_mark(counter)?;
+        Ok(plaintext)
     }
 
     /// Returns the estimated downstream packet loss for this session
