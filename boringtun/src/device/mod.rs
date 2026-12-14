@@ -525,6 +525,8 @@ impl Device {
     }
 
     fn clear_peers(&mut self) {
+        // In case something still holds a removed peer.
+        self.shutdown_endpoints();
         self.peers.clear();
         self.peers_by_idx.clear();
         self.peers_by_ip.clear();

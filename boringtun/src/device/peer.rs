@@ -86,11 +86,17 @@ fn local_bind_addr(addr: SocketAddr, port: u16) -> std::io::Result<SocketAddr> {
 /// one the route to `addr` picks.
 #[cfg(not(target_os = "linux"))]
 fn local_bind_addr(addr: SocketAddr, port: u16) -> std::io::Result<SocketAddr> {
-    Ok(SocketAddr::new(route_source(addr, None)?, port))
+    // Link-local addresses need their scope id to bind.
+    let mut local = route_source(addr, None)?;
+    local.set_port(port);
+    Ok(local)
 }
 
 /// Source address the route to `addr` picks now.
-fn route_source(addr: SocketAddr, #[allow(unused)] fwmark: Option<u32>) -> std::io::Result<IpAddr> {
+fn route_source(
+    addr: SocketAddr,
+    #[allow(unused)] fwmark: Option<u32>,
+) -> std::io::Result<SocketAddr> {
     let probe = socket2::Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
     #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
     if let Some(fwmark) = fwmark {
@@ -101,7 +107,6 @@ fn route_source(addr: SocketAddr, #[allow(unused)] fwmark: Option<u32>) -> std::
     probe
         .local_addr()?
         .as_socket()
-        .map(|local| local.ip())
         .ok_or_else(|| std::io::Error::other("not an inet socket"))
 }
 
@@ -151,12 +156,12 @@ impl Peer {
             }
             *checked = Some(Instant::now());
         }
-        let local = conn
-            .local_addr()
-            .ok()
-            .and_then(|a| a.as_socket())
-            .map(|a| a.ip());
-        route_source(addr, fwmark).is_ok_and(|source| Some(source) != local)
+        let local = conn.local_addr().ok().and_then(|a| a.as_socket());
+        route_source(addr, fwmark).is_ok_and(|mut source| {
+            // Ports differ by design; ip and scope id must match.
+            source.set_port(local.map_or(0, |l| l.port()));
+            Some(source) != local
+        })
     }
 
     /// Records where a valid listener packet came from; returns whether to connect a socket.
@@ -312,7 +317,8 @@ mod tests {
         #[cfg(target_os = "linux")]
         let old_source = IpAddr::from([127, 0, 0, 2]);
         #[cfg(not(target_os = "linux"))]
-        let Ok(old_source) = route_source("192.0.2.1:9".parse().unwrap(), None) else {
+        let Ok(old_source) = route_source("192.0.2.1:9".parse().unwrap(), None).map(|a| a.ip())
+        else {
             eprintln!("skipped: no default route to borrow a second local address from");
             return;
         };
@@ -331,5 +337,28 @@ mod tests {
 
         assert!(peer.set_endpoint(remote, None));
         assert!(peer.endpoint().conn.is_none());
+    }
+
+    #[test]
+    #[cfg(not(target_os = "linux"))]
+    fn link_local_bind_keeps_scope() {
+        use std::net::{Ipv6Addr, SocketAddrV6};
+
+        // Any interface with a link-local address will do.
+        let Some(remote) = (1..64)
+            .map(|scope| SocketAddrV6::new(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1), 9, 0, scope))
+            .find(|remote| route_source((*remote).into(), None).is_ok())
+        else {
+            eprintln!("skipped: no interface with a link-local address");
+            return;
+        };
+
+        let SocketAddr::V6(local) = local_bind_addr(remote.into(), 0).unwrap() else {
+            panic!("IPv6 peer got a non-IPv6 bind address");
+        };
+        assert_eq!(local.scope_id(), remote.scope_id());
+        test_peer(0, Some(remote.into()))
+            .connect_endpoint(0, None)
+            .unwrap();
     }
 }
