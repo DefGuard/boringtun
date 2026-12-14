@@ -1,6 +1,8 @@
 // Copyright (c) 2019 Cloudflare, Inc. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause
 
+#[cfg(not(target_os = "linux"))]
+use std::net::UdpSocket;
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV4, SocketAddrV6},
     str::FromStr,
@@ -75,7 +77,7 @@ fn local_bind_addr(addr: SocketAddr, port: u16) -> std::io::Result<SocketAddr> {
     } else {
         SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0).into()
     };
-    let probe = std::net::UdpSocket::bind(unspecified)?;
+    let probe = UdpSocket::bind(unspecified)?;
     probe.connect(addr)?;
     let mut local = probe.local_addr()?;
     local.set_port(port);
@@ -206,7 +208,7 @@ impl Peer {
 
 #[cfg(test)]
 mod tests {
-    use std::{net::UdpSocket, time::Duration};
+    use std::time::Duration;
 
     use super::*;
     use crate::x25519::{PublicKey, StaticSecret};
